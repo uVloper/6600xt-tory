@@ -10,6 +10,14 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::fs::File;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_RANDOM_ACCESS,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -386,6 +394,7 @@ const PAGE: usize = 64 << 10;
 
 struct Section {
     handle: HANDLE,
+    backing_file: Option<File>,
     pages: usize,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
@@ -431,7 +440,7 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !commit(base + page * PAGE, run * PAGE) {
+            if self.backing_file.is_none() && !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
             for p in page..page + run {
@@ -459,7 +468,7 @@ impl Section {
         if lean() && done() {
             return true;
         }
-        if !counted(Call::Commit, || commit(base, len)) {
+        if !counted(Call::Commit, || self.backing_file.is_some() || commit(base, len)) {
             return false;
         }
         for p in pages {
@@ -623,6 +632,107 @@ static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
     })
 });
 
+/// A disposable, sparse file can back the title's physical-page section
+/// without charging every committed view to the Windows pagefile. The file
+/// remains ordinary writable memory to the title; NTFS allocates disk space
+/// only as pages acquire non-zero contents. This opt-in path is for PCs whose
+/// commit limit is lower than the title's virtual page pool.
+fn sparse_physical_section(size: usize) -> std::io::Result<(HANDLE, File)> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let directory = std::env::temp_dir();
+    let directory_wide: Vec<u16> = directory.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0u64;
+    // SAFETY: the path is NUL-terminated and both output pointers are valid.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            directory_wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if available < size as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            format!("temporary volume has {available} free bytes for a {size}-byte page pool"),
+        ));
+    }
+
+    let mut file = None;
+    for _ in 0..32 {
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!("VIctory-pages-{}-{serial}.tmp", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(
+                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_RANDOM_ACCESS,
+            );
+        match options.open(path) {
+            Ok(created) => {
+                file = Some(created);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let file = file.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not reserve a unique temporary page-pool file",
+        )
+    })?;
+
+    // Mark it sparse before extending it, so the logical page-pool capacity
+    // does not reserve the same amount of physical disk space up front.
+    // SAFETY: FSCTL_SET_SPARSE accepts a null input as SetSparse=TRUE.
+    if unsafe {
+        DeviceIoControl(
+            file.as_raw_handle() as HANDLE,
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut 0,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    file.set_len(size as u64)?;
+
+    // File-backed views are already committed by the filesystem and fault
+    // pages in as needed; unlike the pagefile-backed SEC_RESERVE section,
+    // they need no VirtualAlloc(MEM_COMMIT) calls.
+    let mapping = unsafe {
+        CreateFileMappingW(
+            file.as_raw_handle() as HANDLE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            (size as u64 >> 32) as u32,
+            size as u32,
+            std::ptr::null(),
+        )
+    };
+    if mapping.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((mapping, file))
+}
+
 fn page_table() -> RwLockReadGuard<'static, Pages> {
     PAGES.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -645,24 +755,45 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
+    // The default is a pagefile-backed `SEC_RESERVE` section, committed only
+    // for pages the title actually maps. On a constrained Windows PC, an
+    // opt-in sparse file backs those same views without spending pagefile
+    // commit on every page. Under Wine keep the existing sparse-file path.
+    let mut backing_file = None;
+    let mut handle = std::ptr::null_mut();
+    if !on_wine() && std::env::var_os("VICTORY_PAGE_POOL_FILE").is_some_and(|v| v == "1") {
+        match sparse_physical_section(size) {
+            Ok((mapping, file)) => {
+                handle = mapping;
+                backing_file = Some(file);
+                tracing::info!(
+                    n,
+                    size,
+                    "physical pages use a temporary sparse-file backing"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(n, size, %error, "temporary sparse-file backing unavailable; using the Windows pagefile");
+            }
+        }
+    }
+    if handle.is_null() {
+        // SAFETY: plain pagefile-backed section creation.
+        handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                // Under Wine a committed section is a sparse file, free until
+                // touched, and committing a reserved one page by page costs a
+                // wineserver request each that scans every range committed so
+                // far: commit it whole there.
+                PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+    }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
@@ -680,6 +811,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
     let section = Arc::new(Section {
         handle,
+        backing_file,
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
@@ -751,7 +883,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if slice.section.backing_file.is_none() && !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }

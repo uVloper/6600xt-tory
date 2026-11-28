@@ -3,6 +3,9 @@
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
 //! size. Only in builds with diagnostics.
 
+#[cfg(windows)]
+use crate::heap_accounting::CountedAllocations as _;
+
 use std::path::PathBuf;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -288,7 +291,7 @@ fn read_back_of(
     // SAFETY: plain creation; an open list; locations naming live resources.
     unsafe {
         device
-            .CreateCommittedResource(
+            .create_counted_resource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
@@ -754,7 +757,7 @@ pub(crate) fn probe(
     // SAFETY: plain creation; an open list; locations naming live resources.
     unsafe {
         device
-            .CreateCommittedResource(
+            .create_counted_resource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,

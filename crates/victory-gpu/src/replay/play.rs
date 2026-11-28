@@ -2,6 +2,9 @@
 //! contents back, and runs the frame as often as asked, with its time on
 //! the card and experiments on it (`super::edit`).
 
+#[cfg(windows)]
+use crate::heap_accounting::CountedAllocations as _;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
@@ -774,7 +777,7 @@ impl Player {
             };
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: plain creation.
-            unsafe { self.device.CreateHeap(&desc, &mut heap) }
+            unsafe { self.device.create_counted_heap(&desc, &mut heap) }
                 .with_context(|| format!("heap {}", h.id))?;
             self._heaps.extend(heap.map(|heap| (h.id, heap)));
         }
@@ -816,7 +819,7 @@ impl Player {
                         } else {
                             D3D12_RESOURCE_STATE_COMMON
                         };
-                        self.device.CreateCommittedResource(
+                        self.device.create_counted_resource(
                             &p,
                             D3D12_HEAP_FLAGS(flags & !DROP),
                             &desc,
@@ -830,7 +833,7 @@ impl Player {
                             Type: D3D12_HEAP_TYPE_DEFAULT,
                             ..Default::default()
                         };
-                        self.device.CreateCommittedResource(
+                        self.device.create_counted_resource(
                             &p,
                             D3D12_HEAP_FLAG_NONE,
                             &desc,
@@ -1833,7 +1836,7 @@ impl Player {
             let mut made: Option<ID3D12Resource> = None;
             // SAFETY: plain creation.
             let result = unsafe {
-                self.device.CreateCommittedResource(
+                self.device.create_counted_resource(
                     &props,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,

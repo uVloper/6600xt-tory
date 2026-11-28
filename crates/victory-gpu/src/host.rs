@@ -5,6 +5,9 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
+#[cfg(windows)]
+use crate::heap_accounting::CountedAllocations as _;
+
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -268,7 +271,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         if aside.is_none() {
             let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
                 let mut made: Option<ID3D12Resource> = None;
-                device.CreateCommittedResource(
+                device.create_counted_resource(
                     &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
                     D3D12_HEAP_FLAG_NONE,
                     &D3D12_RESOURCE_DESC {
@@ -6270,7 +6273,7 @@ impl HostList {
                         )
                         .ok()?;
                     device
-                        .CreateCommittedResource(
+                        .create_counted_resource(
                             &readback,
                             D3D12_HEAP_FLAG_NONE,
                             &desc,
@@ -8606,7 +8609,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a read-back buffer.
         let made = unsafe {
-            self.device.CreateCommittedResource(
+            self.device.create_counted_resource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
@@ -8652,7 +8655,7 @@ impl Host {
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
             self.device
-                .CreateCommittedResource(
+                .create_counted_resource(
                     &heap,
                     not_resident(),
                     &desc,
@@ -9539,7 +9542,7 @@ impl Host {
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
-                .CreateCommittedResource(
+                .create_counted_resource(
                     &heap,
                     not_resident(),
                     &desc,
@@ -9628,7 +9631,7 @@ impl Host {
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
-                .CreateCommittedResource(
+                .create_counted_resource(
                     &heap,
                     not_resident(),
                     &desc,
@@ -9678,7 +9681,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
-            self.device.CreateCommittedResource(
+            self.device.create_counted_resource(
                 &heap,
                 not_resident(),
                 &desc,

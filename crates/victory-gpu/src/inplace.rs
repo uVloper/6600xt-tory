@@ -35,6 +35,9 @@
 //!   `VirtualProtect` fail with error 87), nor unmap a view in it. Pages
 //!   outside the opened part are free to change.
 
+#[cfg(windows)]
+use crate::heap_accounting::CountedAllocations as _;
+
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -678,7 +681,7 @@ impl Rig {
         // SAFETY: plain creation.
         unsafe {
             self.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc(size, D3D12_RESOURCE_FLAG_NONE), state, None, &mut buffer)?
+                .create_counted_resource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc(size, D3D12_RESOURCE_FLAG_NONE), state, None, &mut buffer)?
         };
         buffer.ok_or_else(windows::core::Error::empty)
     }
@@ -747,7 +750,7 @@ impl Rig {
         let mut to: Option<ID3D12Resource> = None;
         // SAFETY: plain creation.
         unsafe {
-            self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc(bytes, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut to)?
+            self.device.create_counted_resource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc(bytes, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut to)?
         };
         let to = to.ok_or_else(windows::core::Error::empty)?;
         let mut best = f64::MAX;
@@ -1054,7 +1057,7 @@ unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        let made = rig.device.CreateCommittedResource(
+        let made = rig.device.create_counted_resource(
             &heap,
             D3D12_HEAP_FLAG_NONE,
             &buffer_desc(bytes as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),

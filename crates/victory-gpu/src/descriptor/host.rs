@@ -5,6 +5,9 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
+#[cfg(windows)]
+use crate::heap_accounting::CountedAllocations as _;
+
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -325,7 +328,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                 std::ptr::write_bytes(data, 0x80, 256);
                 let mut made: Option<ID3D12Resource> = None;
                 device
-                    .CreateCommittedResource(
+                    .create_counted_resource(
                         &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                         D3D12_HEAP_FLAG_NONE,
                         &D3D12_RESOURCE_DESC {

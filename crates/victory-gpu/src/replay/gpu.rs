@@ -1,5 +1,8 @@
 //! Small D3D12 helpers the recorder and the replayer share.
 
+#[cfg(windows)]
+use crate::heap_accounting::CountedAllocations as _;
+
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -136,7 +139,7 @@ pub(super) fn buffer(
     let mut data = std::ptr::null_mut();
     // SAFETY: plain creation and mapping.
     unsafe {
-        device.CreateCommittedResource(
+        device.create_counted_resource(
             &heap,
             D3D12_HEAP_FLAG_NONE,
             &buffer_desc(size, flags),

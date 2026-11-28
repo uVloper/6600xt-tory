@@ -5,6 +5,9 @@
 //! buffers a host copy when a draw reads them (`shadow`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[cfg(windows)]
+use crate::heap_accounting::CountedAllocations as _;
+
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -493,7 +496,7 @@ fn twin_texture(
     // SAFETY: the description has the host layout, as in `host_texture`;
     // the out pointer is ours.
     let made = unsafe {
-        host.device.CreateCommittedResource(
+        host.device.create_counted_resource(
             &heap,
             crate::host::not_resident(),
             (&raw const d).cast(),
@@ -557,7 +560,7 @@ fn twin_texture(
         let mut texture: Option<ID3D12Resource> = None;
         // SAFETY: as for the first twin.
         let made = unsafe {
-            host.device.CreateCommittedResource(
+            host.device.create_counted_resource(
                 &heap,
                 crate::host::not_resident(),
                 (&raw const d).cast(),
@@ -2531,7 +2534,7 @@ fn host_texture_as(
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
         unsafe {
-            host.device.CreateCommittedResource(
+            host.device.create_counted_resource(
                 &heap,
                 crate::host::not_resident(),
                 (&raw const d).cast(),

@@ -12,6 +12,9 @@
 //! a quarter of a second (a title that stands still; not a menu, which goes on
 //! drawing: the system's counter shows the compute queue at 100 % there too).
 
+#[cfg(windows)]
+use crate::heap_accounting::CountedAllocations as _;
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -141,7 +144,7 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
             ..Default::default()
         })?;
         let mut sum: Option<ID3D12Resource> = None;
-        device.CreateCommittedResource(
+        device.create_counted_resource(
             &D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()

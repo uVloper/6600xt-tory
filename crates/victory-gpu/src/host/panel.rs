@@ -8,6 +8,9 @@
 //! buffer, behind the title's picture: saved frames and the frame recorder
 //! see the title's own.
 
+#[cfg(windows)]
+use crate::heap_accounting::CountedAllocations as _;
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -265,7 +268,7 @@ impl Buffers {
         // SAFETY: plain creation of a buffer.
         unsafe {
             host.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
+                .create_counted_resource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
         Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
