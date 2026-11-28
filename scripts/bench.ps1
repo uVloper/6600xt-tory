@@ -1,0 +1,252 @@
+param(
+    [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9._-]+$')][string]$Build,
+    [Parameter(Mandatory)][string]$Executable,
+    [Parameter(Mandatory)][string]$WarmCache,
+    [Parameter(Mandatory)][string]$GameDir,
+    [string]$OutputDir
+)
+
+$ErrorActionPreference = 'Stop'
+[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if (!$OutputDir) { $OutputDir = Join-Path $repo 'target\rx6600-bench' }
+$OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
+$run = "$Build-$(Get-Date -Format 'yyyyMMdd-HHmmss-fff')-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
+$runDir = Join-Path $OutputDir $run
+$cachePath = Join-Path (Join-Path $env:LOCALAPPDATA 'VIctory') "bench-$run"
+$results = Join-Path $OutputDir 'results.tsv'
+$header = "build`tto_3d_s`t3d_s`tpeak_commit_mib`tpeak_commit_pct`tpeak_private_mib`tmedian_fps`tpages_input_avg_s`tavg_dropped_per_frame`treason"
+$mutex = [Threading.Mutex]::new($false, 'Local\VictoryRx6600Regression')
+$owns = $false
+$process = $null
+$telemetry = $null
+$frames = $null
+$original = @{}
+$environmentChanged = $false
+$fps = [Collections.Generic.List[double]]::new()
+$paging = [Collections.Generic.List[double]]::new()
+$dropped = [Collections.Generic.List[double]]::new()
+$framePattern = [regex]'(?<stamp>\d{4}-\d\d-\d\dT[\d:.]+Z).*?(?<fps>\d+(?:\.\d+)?) fps, [\d.]+ ms/frame \((?<cpu>[\d.]+) preparing: .*?; (?<gpu>[\d.]+) on the GPU; .*?\), (?<draws>\d+) draws/frame, dropped (?<drop>\d+) without a host pipeline'
+$offset = 0L
+$fragment = ''
+$first3D = $null
+$last3D = $null
+$peak = 0.0
+$peakPercent = 0.0
+$privatePeak = 0.0
+$recorded = $false
+$clock = [Diagnostics.Stopwatch]::new()
+
+$settings = @{
+    VICTORY_CACHE_DIR = $cachePath
+    VICTORY_D3D12_DEBUG = '1'
+    VICTORY_LOG = 'info'
+    VICTORY_LEVELS_ON_DEMAND = '1'
+    VICTORY_RELAY = '2'
+    VICTORY_LATE_WAIT = '3'
+    VICTORY_ASYNC_SUBMIT = '0'
+    VICTORY_THIN = '0'
+    VICTORY_JOIN_PARTS = '4'
+    VICTORY_UPLOAD_AHEAD = '0'
+    VICTORY_TEXTURE_CATCHUP = '0'
+    VICTORY_TEXTURE_BUDGET_MB = '2048'
+    VICTORY_TEXTURE_STAGE_MB = '16'
+    VICTORY_TEXTURE_KEEP = '0'
+    VICTORY_TEXTURE_NO_WAIT = '0'
+    VICTORY_RELAY_COPY = '1'
+    VICTORY_UNDER_WIDE = '0'
+    VICTORY_LAND_ECHO = '0'
+    VICTORY_SHOW_AFTER = '1'
+    VICTORY_AMBIENT = '0.8'
+    VICTORY_AMBIENT_AIR = '1.5'
+    VICTORY_BVH_BUILDER = '0'
+    VICTORY_ACTIVATE_RAYS = '0'
+    VICTORY_RT_RESOLVE = '0'
+    VICTORY_CARD_ROOM_FOR_BUFFERS = '0'
+    VICTORY_LATE_WAIT_LISTS = '32'
+    VICTORY_BURY_LAG = '2'
+    VICTORY_INDIRECT_BATCH = '2'
+}
+$settings.VICTORY_KEYS = '20-21:Enter'
+$settings.VICTORY_PAGE_POOL_FILE = '1'
+Add-Type @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class VictoryBenchMemory
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PerformanceInfo
+    {
+        public uint Size;
+        public UIntPtr CommitTotal, CommitLimit, CommitPeak, PhysicalTotal,
+            PhysicalAvailable, SystemCache, KernelTotal, KernelPaged, KernelNonpaged, PageSize;
+        public uint HandleCount, ProcessCount, ThreadCount;
+    }
+
+    [DllImport("psapi.dll", SetLastError = true)]
+    private static extern bool GetPerformanceInfo(out PerformanceInfo info, uint size);
+
+    public static ulong[] Read()
+    {
+        PerformanceInfo info;
+        if (!GetPerformanceInfo(out info, (uint)Marshal.SizeOf(typeof(PerformanceInfo))))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        ulong page = info.PageSize.ToUInt64();
+        return new ulong[] { info.CommitTotal.ToUInt64() * page,
+            info.CommitLimit.ToUInt64() * page, info.PhysicalAvailable.ToUInt64() * page };
+    }
+}
+'@
+
+function Save-Result([string]$Line) {
+    if (!(Test-Path -LiteralPath $results)) { Set-Content -LiteralPath $results -Value $header -Encoding UTF8 }
+    Add-Content -LiteralPath $results -Value $Line -Encoding UTF8
+    Write-Output $Line
+}
+
+try {
+    try { $owns = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owns = $true }
+    if (!$owns -or (Get-Process -Name victory -ErrorAction SilentlyContinue)) { throw 'VIctory is already running.' }
+    New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+    if (Test-Path -LiteralPath (Join-Path $OutputDir 'STOP.txt')) { throw 'STOP.txt exists.' }
+    New-Item -ItemType Directory -Path $runDir | Out-Null
+    $exe = (Resolve-Path -LiteralPath $Executable).Path
+    $game = (Resolve-Path -LiteralPath (Join-Path $GameDir 'game_scarlett_master.exe')).Path
+    $seed = (Resolve-Path -LiteralPath $WarmCache).Path
+    foreach ($dll in @('dxcompiler.dll', 'dxil.dll')) {
+        if (!(Test-Path -LiteralPath (Join-Path (Split-Path $exe) $dll))) { throw "$dll missing next to the executable." }
+    }
+    & "$env:WINDIR\System32\robocopy.exe" $seed $cachePath /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP > (Join-Path $runDir 'cache-copy.log')
+    if ($LASTEXITCODE -ge 8) { throw "Cache copy failed ($LASTEXITCODE)." }
+    Get-ChildItem Env:VICTORY_* | ForEach-Object { $original[$_.Name] = $_.Value }
+    $environmentChanged = $true
+    Get-ChildItem Env:VICTORY_* | ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
+    $settings.VICTORY_D3D12_HEAP_STATS = Join-Path $runDir 'd3d12-heaps.csv'
+    foreach ($key in $settings.Keys) { Set-Item -LiteralPath ('Env:' + $key) -Value $settings[$key] }
+    $stdout = Join-Path $runDir 'stdout.log'
+    $stderr = Join-Path $runDir 'stderr.log'
+    $telemetry = [IO.StreamWriter]::new((Join-Path $runDir 'memory.csv'))
+    $frames = [IO.StreamWriter]::new((Join-Path $runDir 'frames.csv'))
+    $telemetry.AutoFlush = $true
+    $frames.AutoFlush = $true
+    $telemetry.WriteLine('elapsed_s,total_bytes,limit_bytes,private_bytes,working_set_bytes,free_ram_bytes,under_768_mib,pages_input_s,page_faults_s')
+    $frames.WriteLine('elapsed_s,fps,cpu_preparing_ms,gpu_ms,draws_per_frame,dropped_per_frame')
+    $m = Get-CimInstance Win32_PerfRawData_PerfOS_Memory
+    Get-Process | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 10 Name,Id,PrivateMemorySize64,WorkingSet64 |
+        Export-Csv -LiteralPath (Join-Path $runDir 'processes.csv') -NoTypeInformation
+    $launched = [DateTimeOffset]::UtcNow
+    $clock.Start()
+    $process = Start-Process -FilePath $exe -ArgumentList @('run', ('"' + $game + '"'), '--console', 'series-s', '--execute') `
+        -WorkingDirectory $repo -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    $nextCounters = 5.0
+    $reason = $null
+    do {
+        $elapsed = $clock.Elapsed.TotalSeconds
+        $memory = [VictoryBenchMemory]::Read()
+        $process.Refresh()
+        $privateBytes = $workingBytes = $null
+        if (!$process.HasExited) {
+            try {
+                $privateBytes = $process.PrivateMemorySize64
+                $workingBytes = $process.WorkingSet64
+                $privatePeak = [math]::Max($privatePeak, $privateBytes / 1MB)
+            } catch [InvalidOperationException] { if (!$process.HasExited) { throw } }
+            $peak = [math]::Max($peak, $memory[0] / 1MB)
+            $peakPercent = [math]::Max($peakPercent, 100 * $memory[0] / $memory[1])
+        }
+        $log = [IO.File]::Open($stderr, 'Open', 'Read', 'ReadWrite')
+        try {
+            $log.Position = $offset
+            $buffer = [byte[]]::new([int][math]::Min(4194304, $log.Length - $offset))
+            $count = $log.Read($buffer, 0, $buffer.Length)
+            $offset += $count
+        } finally { $log.Dispose() }
+        $lines = ($fragment + [Text.Encoding]::UTF8.GetString($buffer, 0, $count)).Split("`n")
+        $fragment = $lines[-1]
+        for ($i = 0; $i -lt $lines.Count - 1; $i++) {
+            if (!$lines[$i].Contains(' draws/frame,')) { continue }
+            $match = $framePattern.Match($lines[$i])
+            if (!$match.Success) { continue }
+            $draws = [int]$match.Groups['draws'].Value
+            $t = ([DateTimeOffset]::Parse($match.Groups['stamp'].Value) - $launched).TotalSeconds
+            $f = [double]$match.Groups['fps'].Value
+            $drop = [double]$match.Groups['drop'].Value
+            $frames.WriteLine(('{0:F3},{1},{2},{3},{4},{5}' -f $t,$f,$match.Groups['cpu'].Value,$match.Groups['gpu'].Value,$draws,$drop))
+            if ($draws -ge 100) {
+                if ($null -eq $first3D) { $first3D = $t }
+                $last3D = $t
+                $fps.Add($f)
+                $dropped.Add($drop)
+            }
+        }
+        $pageInput = $faults = $null
+        if ($elapsed -ge $nextCounters) {
+            $n = Get-CimInstance Win32_PerfRawData_PerfOS_Memory
+            $span = ([double]$n.Timestamp_PerfTime - [double]$m.Timestamp_PerfTime) / [double]$n.Frequency_PerfTime
+            if ($span -gt 0) {
+                $pageInput = ([double]$n.PagesInputPersec - [double]$m.PagesInputPersec) / $span
+                $faults = ([double]$n.PageFaultsPersec - [double]$m.PageFaultsPersec) / $span
+                if ($null -ne $last3D -and ($elapsed - $last3D) -lt 15 -and $pageInput -ge 0) { $paging.Add($pageInput) }
+            }
+            $m = $n
+            $nextCounters = $elapsed + 5.0
+        }
+        $telemetry.WriteLine(('{0:F3},{1},{2},{3},{4},{5},{6},{7:F2},{8:F2}' -f $elapsed,$memory[0],$memory[1],$privateBytes,$workingBytes,$memory[2],([int]($memory[2] -lt 768MB)),$pageInput,$faults))
+        if ($process.HasExited) {
+            $reason = "exit_$($process.ExitCode)"
+            if ($null -eq $first3D) { $reason = "descartado_before_3d_$reason" }
+        } elseif ($null -eq $first3D -and $elapsed -ge 180) {
+            $reason = 'descartado_startup_timeout'
+        } elseif ($null -ne $first3D -and $elapsed -ge ($first3D + 600)) {
+            $reason = if (($elapsed - $last3D) -le 10) { 'benchmark_timeout_10m_3d' } else { 'benchmark_timeout_3d_interrupted' }
+        }
+        if (!$reason) { Start-Sleep -Milliseconds 400 }
+    } until ($reason)
+    $seconds3d = if ($reason -eq 'benchmark_timeout_10m_3d') { 600.0 } elseif ($null -ne $first3D) { $last3D - $first3D } else { 0.0 }
+    $median = $avgDropped = $avgPages = $null
+    if ($fps.Count) {
+        $values = $fps.ToArray()
+        [Array]::Sort($values)
+        $median = ($values[[int][math]::Floor(($values.Length - 1) / 2)] + $values[[int][math]::Floor($values.Length / 2)]) / 2
+        $avgDropped = ($dropped | Measure-Object -Average).Average
+    }
+    if ($paging.Count) { $avgPages = ($paging | Measure-Object -Average).Average }
+    if ($null -ne $first3D -and $reason -like 'exit_*') {
+        $fatal = Select-String -LiteralPath $stderr -Pattern 'device (removed|hung)|out of memory|0x8007000e|panicked|fatal error' |
+            Select-Object -Last 1
+        if ($fatal) {
+            $fatal.Line | Set-Content -LiteralPath (Join-Path $runDir 'exit-detail.txt')
+            if ($fatal.Line -match 'out of memory|0x8007000e') { $reason += '_oom' }
+            elseif ($fatal.Line -match 'device (removed|hung)') { $reason += '_gpu_device' }
+            else { $reason += '_fatal_log' }
+        }
+    }
+    $recorded = $true
+    Save-Result ("{0}`t{1:F2}`t{2:F2}`t{3:F2}`t{4:F3}`t{5:F2}`t{6:F2}`t{7:F2}`t{8:F2}`t{9}" -f $Build,$first3D,$seconds3d,$peak,$peakPercent,$privatePeak,$median,$avgPages,$avgDropped,$reason)
+    if ($reason -match '^exit_\S+$' -and $reason -notmatch '_oom$') {
+        "Unexpected termination ($reason). See $runDir." | Set-Content -LiteralPath (Join-Path $OutputDir 'STOP.txt')
+        exit 1
+    }
+} catch {
+    if ($owns -and (Test-Path -LiteralPath $OutputDir)) {
+        $stopPath = Join-Path $OutputDir 'STOP.txt'
+        if (!(Test-Path -LiteralPath $stopPath)) { "$($_.Exception.Message) See $runDir." | Set-Content -LiteralPath $stopPath }
+        if (!$recorded) { Save-Result ($Build + ("`t" * 9) + 'stop_benchmark_error') }
+    }
+    throw
+} finally {
+    if ($process -and !$process.HasExited) {
+        Stop-Process -InputObject $process -Force
+        [void]$process.WaitForExit(5000)
+    }
+    if ($frames) { $frames.Dispose() }
+    if ($telemetry) { $telemetry.Dispose() }
+    if ($environmentChanged) {
+        Get-ChildItem Env:VICTORY_* | ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
+        foreach ($key in $original.Keys) { Set-Item -LiteralPath ('Env:' + $key) -Value $original[$key] }
+    }
+    if ($process) { $process.Dispose() }
+    if ($owns) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
+}
