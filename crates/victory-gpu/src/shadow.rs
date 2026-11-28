@@ -2804,19 +2804,12 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// - only the copy holds its host buffer: no descriptor slot views it (a
 ///   slot keeps the buffer it views, `HostHeap::kept`), so no draw can read
 ///   it through a slot made earlier;
-/// - nothing asked for it recently. Under system memory pressure, a
-///   completed submission fence lets us reclaim an unreferenced window
-///   as soon as it has been unused for one frame.
+/// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    let free_ram = crate::host::available_physical_ram();
-    let idle_ms = crate::host::ram_idle_ms(free_ram);
-    let (started, finished) = crate::host::submissions();
-    let fence_reclaim = idle_ms <= 2_000 && started == finished && crate::queue::queued() == 0;
-    let (idle_ms, idle_frames) = if fence_reclaim { (0, 1) } else { (idle_ms, IDLE_FRAMES) };
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -2824,13 +2817,13 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
+        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
                 Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, idle_frames)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
-                    && s.card.as_ref().is_none_or(|card| crate::host::references(&card.staging) == 1)
             })
             .map(|(key, _)| *key)
             .collect();
@@ -2845,14 +2838,9 @@ pub(crate) fn let_go_idle() {
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        if fence_reclaim {
-            // The submitter is between submissions. Recording threads
-            // obtain windows under LOOSE and hold them through their
-            // lists or keep their resources in descriptor slots.
-            drop(shadow);
-        } else {
-            crate::host::retire(shadow);
-        }
+        // Nothing runs now and nothing names it: freed at once unless a
+        // submission is running after all.
+        crate::host::retire(shadow);
     }
 }
 
