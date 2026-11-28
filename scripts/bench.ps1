@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$WarmCache,
     [Parameter(Mandatory)][string]$GameDir,
     [string]$OutputDir,
-    [string]$CompareTo
+    [Parameter(Mandatory)][ValidateRange(1, 1048576)][double]$StandardCommitMiB
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,18 +16,26 @@ $run = "$Build-$(Get-Date -Format 'yyyyMMdd-HHmmss-fff')-$([Guid]::NewGuid().ToS
 $runDir = Join-Path $OutputDir $run
 $cachePath = Join-Path (Join-Path $env:LOCALAPPDATA 'VIctory') "bench-$run"
 $results = Join-Path $OutputDir 'results.tsv'
-$header = "build`tto_3d_s`t3d_s`tpeak_commit_mib`tpeak_commit_pct`tpeak_private_mib`tmedian_fps`tpages_input_avg_s`tavg_dropped_per_frame`treason"
+$header = "build`tto_3d_s`t3d_s`tpeak_commit_mib`tpeak_commit_pct`tpeak_private_mib`tmedian_fps`tpages_input_avg_s`tavg_dropped_per_frame`treason`tinitial_commit_mib`tinitial_free_ram_mib`tcommit_growth_mib`tlog_errors`trun"
 $mutex = [Threading.Mutex]::new($false, 'Local\VictoryRx6600Regression')
 $owns = $false
 $process = $null
 $telemetry = $null
 $frames = $null
+$errorsLog = $null
 $original = @{}
 $environmentChanged = $false
 $fps = [Collections.Generic.List[double]]::new()
 $paging = [Collections.Generic.List[double]]::new()
 $dropped = [Collections.Generic.List[double]]::new()
 $framePattern = [regex]'(?<stamp>\d{4}-\d\d-\d\dT[\d:.]+Z).*?(?<fps>\d+(?:\.\d+)?) fps, [\d.]+ ms/frame \((?<cpu>[\d.]+) preparing: .*?; (?<gpu>[\d.]+) on the GPU; .*?\), (?<draws>\d+) draws/frame, dropped (?<drop>\d+) without a host pipeline'
+$errorPattern = [regex]'(?i)\bERROR\b|0x8007000e|out of memory|memory allocation of [0-9]+ bytes failed|device (removed|hung)|panicked|fatal error|disk full|0x80070070|not enough space on (the )?disk'
+$oomPattern = [regex]'(?i)0x8007000e|out of memory|memory allocation of [0-9]+ bytes failed'
+$diskFullPattern = [regex]'(?i)0x80070070|disk full|not enough space on (the )?disk'
+$logErrorCount = 0
+$oom = $false
+$diskFull = $false
+$deviceLost = $false
 $offset = 0L
 $fragment = ''
 $first3D = $null
@@ -36,7 +44,6 @@ $peak = 0.0
 $peakPercent = 0.0
 $privatePeak = 0.0
 $recorded = $false
-$reference = $null
 $clock = [Diagnostics.Stopwatch]::new()
 
 $settings = @{
@@ -112,11 +119,8 @@ try {
     if (!$owns -or (Get-Process -Name victory -ErrorAction SilentlyContinue)) { throw 'VIctory is already running.' }
     New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
     if (Test-Path -LiteralPath (Join-Path $OutputDir 'STOP.txt')) { throw 'STOP.txt exists.' }
-    if ($CompareTo) {
-        $reference = Import-Csv -LiteralPath $results -Delimiter "`t" | Where-Object { $_.build -eq $CompareTo } | Select-Object -Last 1
-        if (!$reference -or !$reference.median_fps -or [double]$reference.'3d_s' -le 0) {
-            throw "No usable benchmark reference for $CompareTo."
-        }
+    if ((Test-Path -LiteralPath $results) -and ((Get-Content -LiteralPath $results -TotalCount 1) -ne $header)) {
+        throw 'results.tsv does not have the current benchmark columns.'
     }
     New-Item -ItemType Directory -Path $runDir | Out-Null
     $exe = (Resolve-Path -LiteralPath $Executable).Path
@@ -136,13 +140,26 @@ try {
     $stderr = Join-Path $runDir 'stderr.log'
     $telemetry = [IO.StreamWriter]::new((Join-Path $runDir 'memory.csv'))
     $frames = [IO.StreamWriter]::new((Join-Path $runDir 'frames.csv'))
+    $errorsLog = [IO.StreamWriter]::new((Join-Path $runDir 'errors.log'))
     $telemetry.AutoFlush = $true
     $frames.AutoFlush = $true
+    $errorsLog.AutoFlush = $true
     $telemetry.WriteLine('elapsed_s,total_bytes,limit_bytes,private_bytes,working_set_bytes,free_ram_bytes,under_768_mib,pages_input_s,page_faults_s')
     $frames.WriteLine('elapsed_s,fps,cpu_preparing_ms,gpu_ms,draws_per_frame,dropped_per_frame')
     $m = Get-CimInstance Win32_PerfRawData_PerfOS_Memory
     Get-Process | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 10 Name,Id,PrivateMemorySize64,WorkingSet64 |
         Export-Csv -LiteralPath (Join-Path $runDir 'processes.csv') -NoTypeInformation
+    $launchMemory = [VictoryBenchMemory]::Read()
+    $initialCommit = $launchMemory[0] / 1MB
+    $initialFreeRam = $launchMemory[2] / 1MB
+    $telemetry.WriteLine(('0.000,{0},{1},0,0,{2},{3},,' -f $launchMemory[0],$launchMemory[1],$launchMemory[2],([int]($launchMemory[2] -lt 768MB))))
+    if ($initialCommit -gt ($StandardCommitMiB + 1000)) {
+        Save-Result ("{0}`t`t`t`t`t`t`t`t`tdescartado_initial_commit`t{1:F2}`t{2:F2}`t`t0`t{3}" -f $Build,$initialCommit,$initialFreeRam,$run)
+        $recorded = $true
+        exit 2
+    }
+    $peak = $initialCommit
+    $peakPercent = 100 * $launchMemory[0] / $launchMemory[1]
     $launched = [DateTimeOffset]::UtcNow
     $clock.Start()
     $process = Start-Process -FilePath $exe -ArgumentList @('run', ('"' + $game + '"'), '--console', 'series-s', '--execute') `
@@ -174,8 +191,16 @@ try {
         $lines = ($fragment + [Text.Encoding]::UTF8.GetString($buffer, 0, $count)).Split("`n")
         $fragment = $lines[-1]
         for ($i = 0; $i -lt $lines.Count - 1; $i++) {
-            if (!$lines[$i].Contains(' draws/frame,')) { continue }
-            $match = $framePattern.Match($lines[$i])
+            $line = $lines[$i]
+            if ($errorPattern.IsMatch($line)) {
+                $errorsLog.WriteLine($line.TrimEnd("`r"))
+                $logErrorCount++
+                $oom = $oom -or $oomPattern.IsMatch($line)
+                $diskFull = $diskFull -or $diskFullPattern.IsMatch($line)
+                $deviceLost = $deviceLost -or ($line -match 'device (removed|hung)')
+            }
+            if (!$line.Contains(' draws/frame,')) { continue }
+            $match = $framePattern.Match($line)
             if (!$match.Success) { continue }
             $draws = [int]$match.Groups['draws'].Value
             $t = ([DateTimeOffset]::Parse($match.Groups['stamp'].Value) - $launched).TotalSeconds
@@ -202,7 +227,8 @@ try {
             $nextCounters = $elapsed + 5.0
         }
         $telemetry.WriteLine(('{0:F3},{1},{2},{3},{4},{5},{6},{7:F2},{8:F2}' -f $elapsed,$memory[0],$memory[1],$privateBytes,$workingBytes,$memory[2],([int]($memory[2] -lt 768MB)),$pageInput,$faults))
-        if ($process.HasExited) {
+        if ($diskFull) { throw 'The game log reported disk full.' }
+        if ($process.HasExited -and $offset -ge (Get-Item -LiteralPath $stderr).Length) {
             $reason = "exit_$($process.ExitCode)"
             if ($null -eq $first3D) { $reason = "descartado_before_3d_$reason" }
         } elseif ($null -eq $first3D -and $elapsed -ge 180) {
@@ -222,37 +248,17 @@ try {
     }
     if ($paging.Count) { $avgPages = ($paging | Measure-Object -Average).Average }
     if ($reason -match '^(descartado_before_3d_)?exit_') {
-        $fatal = Select-String -LiteralPath $stderr -Pattern 'device (removed|hung)|out of memory|0x8007000e|memory allocation of [0-9]+ bytes failed|panicked|fatal error' |
-            Select-Object -Last 1
-        if ($fatal) {
-            $fatal.Line | Set-Content -LiteralPath (Join-Path $runDir 'exit-detail.txt')
-            if ($fatal.Line -match 'out of memory|0x8007000e|memory allocation of [0-9]+ bytes failed') { $reason += '_oom' }
-            elseif ($fatal.Line -match 'device (removed|hung)') { $reason += '_gpu_device' }
-            else { $reason += '_fatal_log' }
-        }
+        if ($oom) { $reason += '_oom' }
+        elseif ($deviceLost) { $reason += '_gpu_device' }
     }
-    $exhausted = $reason -match '_oom$' -and $peakPercent -ge 99.9
-    $unexpected = $exhausted -or ($reason -match '^exit_' -and $reason -notmatch '_oom$')
-    if ($reference -and !$unexpected -and $reason -notmatch '^descartado_') {
-        $gain = [double]$reference.peak_commit_mib - $peak
-        if ($gain -lt 300 -or $seconds3d -lt (0.95 * [double]$reference.'3d_s') -or
-            $median -lt (0.95 * [double]$reference.median_fps)) {
-            $reason = "descartado_${reason}_criteria"
-        } else {
-            $reason = "mantido_${reason}_gain_$([math]::Round($gain, 1))MiB"
-        }
-    }
-    Save-Result ("{0}`t{1:F2}`t{2:F2}`t{3:F2}`t{4:F3}`t{5:F2}`t{6:F2}`t{7:F2}`t{8:F2}`t{9}" -f $Build,$first3D,$seconds3d,$peak,$peakPercent,$privatePeak,$median,$avgPages,$avgDropped,$reason)
+    $growth = $peak - $initialCommit
+    Save-Result ("{0}`t{1:F2}`t{2:F2}`t{3:F2}`t{4:F3}`t{5:F2}`t{6:F2}`t{7:F2}`t{8:F2}`t{9}`t{10:F2}`t{11:F2}`t{12:F2}`t{13}`t{14}" -f $Build,$first3D,$seconds3d,$peak,$peakPercent,$privatePeak,$median,$avgPages,$avgDropped,$reason,$initialCommit,$initialFreeRam,$growth,$logErrorCount,$run)
     $recorded = $true
-    if ($unexpected) {
-        "Unexpected termination ($reason). See $runDir." | Set-Content -LiteralPath (Join-Path $OutputDir 'STOP.txt')
-        exit 1
-    }
 } catch {
     if ($owns -and (Test-Path -LiteralPath $OutputDir)) {
         $stopPath = Join-Path $OutputDir 'STOP.txt'
         if (!(Test-Path -LiteralPath $stopPath)) { "$($_.Exception.Message) See $runDir." | Set-Content -LiteralPath $stopPath }
-        if (!$recorded) { Save-Result ($Build + ("`t" * 9) + 'stop_benchmark_error') }
+        if (!$recorded) { Save-Result ($Build + ("`t" * 9) + 'stop_benchmark_error' + ("`t" * 5) + $run) }
     }
     throw
 } finally {
@@ -261,6 +267,7 @@ try {
         [void]$process.WaitForExit(5000)
     }
     if ($frames) { $frames.Dispose() }
+    if ($errorsLog) { $errorsLog.Dispose() }
     if ($telemetry) { $telemetry.Dispose() }
     if ($environmentChanged) {
         Get-ChildItem Env:VICTORY_* | ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
