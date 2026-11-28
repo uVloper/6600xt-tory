@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$Executable,
     [Parameter(Mandatory)][string]$WarmCache,
     [Parameter(Mandatory)][string]$GameDir,
-    [string]$OutputDir
+    [string]$OutputDir,
+    [string]$CompareTo
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,6 +36,7 @@ $peak = 0.0
 $peakPercent = 0.0
 $privatePeak = 0.0
 $recorded = $false
+$reference = $null
 $clock = [Diagnostics.Stopwatch]::new()
 
 $settings = @{
@@ -110,6 +112,12 @@ try {
     if (!$owns -or (Get-Process -Name victory -ErrorAction SilentlyContinue)) { throw 'VIctory is already running.' }
     New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
     if (Test-Path -LiteralPath (Join-Path $OutputDir 'STOP.txt')) { throw 'STOP.txt exists.' }
+    if ($CompareTo) {
+        $reference = Import-Csv -LiteralPath $results -Delimiter "`t" | Where-Object { $_.build -eq $CompareTo } | Select-Object -Last 1
+        if (!$reference -or !$reference.median_fps -or [double]$reference.'3d_s' -le 0) {
+            throw "No usable benchmark reference for $CompareTo."
+        }
+    }
     New-Item -ItemType Directory -Path $runDir | Out-Null
     $exe = (Resolve-Path -LiteralPath $Executable).Path
     $game = (Resolve-Path -LiteralPath (Join-Path $GameDir 'game_scarlett_master.exe')).Path
@@ -139,6 +147,7 @@ try {
     $clock.Start()
     $process = Start-Process -FilePath $exe -ArgumentList @('run', ('"' + $game + '"'), '--console', 'series-s', '--execute') `
         -WorkingDirectory $repo -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    $null = $process.Handle
     $nextCounters = 5.0
     $reason = $null
     do {
@@ -212,19 +221,30 @@ try {
         $avgDropped = ($dropped | Measure-Object -Average).Average
     }
     if ($paging.Count) { $avgPages = ($paging | Measure-Object -Average).Average }
-    if ($null -ne $first3D -and $reason -like 'exit_*') {
-        $fatal = Select-String -LiteralPath $stderr -Pattern 'device (removed|hung)|out of memory|0x8007000e|panicked|fatal error' |
+    if ($reason -match '^(descartado_before_3d_)?exit_') {
+        $fatal = Select-String -LiteralPath $stderr -Pattern 'device (removed|hung)|out of memory|0x8007000e|memory allocation of [0-9]+ bytes failed|panicked|fatal error' |
             Select-Object -Last 1
         if ($fatal) {
             $fatal.Line | Set-Content -LiteralPath (Join-Path $runDir 'exit-detail.txt')
-            if ($fatal.Line -match 'out of memory|0x8007000e') { $reason += '_oom' }
+            if ($fatal.Line -match 'out of memory|0x8007000e|memory allocation of [0-9]+ bytes failed') { $reason += '_oom' }
             elseif ($fatal.Line -match 'device (removed|hung)') { $reason += '_gpu_device' }
             else { $reason += '_fatal_log' }
         }
     }
-    $recorded = $true
+    $exhausted = $reason -match '_oom$' -and $peakPercent -ge 99.9
+    $unexpected = $exhausted -or ($reason -match '^exit_' -and $reason -notmatch '_oom$')
+    if ($reference -and !$unexpected -and $reason -notmatch '^descartado_') {
+        $gain = [double]$reference.peak_commit_mib - $peak
+        if ($gain -lt 300 -or $seconds3d -lt (0.95 * [double]$reference.'3d_s') -or
+            $median -lt (0.95 * [double]$reference.median_fps)) {
+            $reason = "descartado_${reason}_criteria"
+        } else {
+            $reason = "mantido_${reason}_gain_$([math]::Round($gain, 1))MiB"
+        }
+    }
     Save-Result ("{0}`t{1:F2}`t{2:F2}`t{3:F2}`t{4:F3}`t{5:F2}`t{6:F2}`t{7:F2}`t{8:F2}`t{9}" -f $Build,$first3D,$seconds3d,$peak,$peakPercent,$privatePeak,$median,$avgPages,$avgDropped,$reason)
-    if ($reason -match '^exit_\S+$' -and $reason -notmatch '_oom$') {
+    $recorded = $true
+    if ($unexpected) {
         "Unexpected termination ($reason). See $runDir." | Set-Content -LiteralPath (Join-Path $OutputDir 'STOP.txt')
         exit 1
     }
