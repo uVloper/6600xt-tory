@@ -13,6 +13,7 @@ public sealed class VictoryThreadCpu : IDisposable
 
     [DllImport("kernel32.dll")] private static extern IntPtr OpenThread(uint rights, bool inherit, uint id);
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")] private static extern uint GetProcessIdOfThread(IntPtr thread);
     [DllImport("kernel32.dll")] private static extern IntPtr LocalFree(IntPtr address);
     [DllImport("kernel32.dll")] private static extern int GetThreadDescription(IntPtr thread, out IntPtr name);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern int SetThreadDescription(IntPtr thread, string name);
@@ -70,6 +71,10 @@ public sealed class VictoryThreadCpu : IDisposable
         bool canName = handle != IntPtr.Zero && nameUnnamed;
         if (handle == IntPtr.Zero && nameUnnamed) handle = OpenThread(Query, false, id);
         if (handle == IntPtr.Zero) return;
+        if (GetProcessIdOfThread(handle) != (uint)process.Id) {
+            CloseHandle(handle);
+            return;
+        }
         long birth, exit, kernel, user;
         if (!GetThreadTimes(handle, out birth, out exit, out kernel, out user)) {
             CloseHandle(handle);
@@ -96,6 +101,7 @@ public sealed class VictoryThreadCpu : IDisposable
                 foreach (ProcessThread thread in process.Threads)
                     if (!active.ContainsKey((uint)thread.Id)) Add((uint)thread.Id);
             } catch (InvalidOperationException) { }
+              catch (System.ComponentModel.Win32Exception) { }
         }
         long at = Stopwatch.GetTimestamp();
         try {
