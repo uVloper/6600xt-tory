@@ -160,26 +160,6 @@ try {
     foreach ($dll in @('dxcompiler.dll', 'dxil.dll')) {
         if (!(Test-Path -LiteralPath (Join-Path (Split-Path $exe) $dll))) { throw "$dll missing next to the executable." }
     }
-    $admissionClock = [Diagnostics.Stopwatch]::StartNew()
-    $cacheCopied = $false
-    do {
-        $launchMemory = [VictoryBenchMemory]::Read()
-        if ($launchMemory[0] -le (20500 * 1MB)) {
-            if ($cacheCopied) { break }
-            & "$env:WINDIR\System32\robocopy.exe" $seed $cachePath /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP > (Join-Path $runDir 'cache-copy.log')
-            if ($LASTEXITCODE -ge 8) { throw "Cache copy failed ($LASTEXITCODE)." }
-            $cacheCopied = $true
-            continue
-        }
-        $attempt = [int]$admissionClock.Elapsed.TotalSeconds
-        Save-Processes (Join-Path $runDir "processes-refused-${attempt}s.csv")
-        if ($admissionClock.Elapsed.TotalSeconds -ge 1800) {
-            Save-Result (("{0}`t`t`t`t`t`t`t`t`tnao_admitida`t{1:F2}`t{2:F2}`t`t0`t{3}" -f $Build,($launchMemory[0]/1MB),($launchMemory[2]/1MB),$run) + ("`t" * 11))
-            $recorded = $true
-            return
-        }
-        Start-Sleep -Seconds ([int][math]::Ceiling([math]::Min(60,1800-$admissionClock.Elapsed.TotalSeconds)))
-    } while ($true)
     Get-ChildItem Env:VICTORY_* | ForEach-Object { $original[$_.Name] = $_.Value }
     $environmentChanged = $true
     Get-ChildItem Env:VICTORY_* | ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
@@ -196,8 +176,27 @@ try {
     $errorsLog.AutoFlush = $true
     $telemetry.WriteLine('elapsed_s,total_bytes,limit_bytes,private_bytes,working_set_bytes,free_ram_bytes,under_768_mib,pages_input_s,page_faults_s')
     $frames.WriteLine('elapsed_s,fps,cpu_preparing_ms,gpu_ms,draws_per_frame,dropped_per_frame')
-    $m = Get-CimInstance Win32_PerfRawData_PerfOS_Memory
-    Save-Processes (Join-Path $runDir 'processes.csv')
+    $admissionClock = [Diagnostics.Stopwatch]::StartNew()
+    $cacheCopied = $false
+    do {
+        $launchMemory = [VictoryBenchMemory]::Read()
+        if ($launchMemory[0] -le (20500 * 1MB)) {
+            if ($cacheCopied) { break }
+            & "$env:WINDIR\System32\robocopy.exe" $seed $cachePath /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP > (Join-Path $runDir 'cache-copy.log')
+                if ($LASTEXITCODE -ge 8) { throw "Cache copy failed ($LASTEXITCODE)." }
+                $cacheCopied = $true
+                continue
+            }
+        }
+        $attempt = [int]$admissionClock.Elapsed.TotalSeconds
+        Save-Processes (Join-Path $runDir "processes-refused-${attempt}s.csv")
+        if ($admissionClock.Elapsed.TotalSeconds -ge 1800) {
+            Save-Result (("{0}`t`t`t`t`t`t`t`t`tnao_admitida`t{1:F2}`t{2:F2}`t`t0`t{3}" -f $Build,($launchMemory[0]/1MB),($launchMemory[2]/1MB),$run) + ("`t" * 11))
+            $recorded = $true
+            return
+        }
+        Start-Sleep -Seconds ([int][math]::Ceiling([math]::Min(60,1800-$admissionClock.Elapsed.TotalSeconds)))
+    } while ($true)
     $initialCommit = $launchMemory[0] / 1MB
     $initialFreeRam = $launchMemory[2] / 1MB
     $telemetry.WriteLine(('0.000,{0},{1},0,0,{2},{3},,' -f $launchMemory[0],$launchMemory[1],$launchMemory[2],([int]($launchMemory[2] -lt 768MB))))
@@ -290,7 +289,7 @@ try {
         }
         if (!$reason) { Start-Sleep -Milliseconds 400 }
     } until ($reason)
-    $seconds3d = if ($reason -eq 'benchmark_timeout_10m_3d') { 600.0 } elseif ($null -ne $first3D) { $last3D - $first3D } else { 0.0 }
+    $seconds3d = if ($reason -eq 'benchmark_timeout_10m_3d') { 600.0 } elseif ($reason -eq 'medida_3d_plus20') { [math]::Max(20.0, $last3D - $first3D) } elseif ($null -ne $first3D) { $last3D - $first3D } else { 0.0 }
     $median = $avgDropped = $avgPages = $null
     if ($fps.Count) {
         $median = Get-Median $fps
