@@ -92,6 +92,8 @@ def main(run):
     intervals = collections.defaultdict(list)
     readbacks = sorted((e for e in entries if e["kind"] in READBACK), key=lambda e: e["start_ticks"])
     readback_starts = [e["start_ticks"] for e in readbacks]
+    translation = sorted((e for e in entries if e["kind"] == "translation"), key=lambda e: e["start_ticks"])
+    translation_starts = [e["start_ticks"] for e in translation]
     for event in entries:
         kind = event["kind"]
         if kind.startswith("sample_"):
@@ -117,7 +119,7 @@ def main(run):
         sample_spans[thread] = spans
         sample_starts[thread] = [e["start_ticks"] for e in spans]
     all_frames, buckets = [], collections.defaultdict(list)
-    readback_buckets = collections.defaultdict(lambda: [0, 0, 0])
+    readback_buckets = collections.defaultdict(lambda: collections.defaultdict(lambda: [0, 0, 0]))
     for previous, frame in valid:
         a, b, thread = previous["start_ticks"], frame["start_ticks"], frame["thread"]
         events = list(around(intervals.get(thread, []), starts.get(thread, []), a, b))
@@ -129,15 +131,18 @@ def main(run):
         gpu_span = (max((e["end_ticks"] for e in stamped), default=0) -
                     min((e["start_ticks"] for e in stamped), default=0)) * scale if stamped else None
         bucket = (b - start) // (frequency * 5)
+        translation_total = sum(min(e["end_ticks"], b) - max(e["start_ticks"], a)
+                                for e in around(translation, translation_starts, a, b))
         row = {"frame": frame["frame"], "second": (b - start) / frequency,
                "wall_ms": (b-a) * scale, **{k: amounts[k] * scale for k in PRIORITY},
                "gpu_span_ms": gpu_span, "gpu_busy_in_wall_ms": amounts["gpu_busy_in_wall"] * scale,
-               "gpu_cpu_overlap_ms": amounts["gpu_cpu_overlap"] * scale, "lost_events": frame["bytes"]}
+               "gpu_cpu_overlap_ms": amounts["gpu_cpu_overlap"] * scale,
+               "translation_all_threads_ms": translation_total * scale, "lost_events": frame["bytes"]}
         all_frames.append(row)
         buckets[bucket].append(row)
         for e in around(readbacks, readback_starts, a, b):
             key = (bucket, e["kind"], e["resource"])
-            rec = readback_buckets[key]
+            rec = readback_buckets[key][frame["frame"]]
             rec[1] += min(e["end_ticks"], b) - max(e["start_ticks"], a)
             if a <= e["start_ticks"] < b:
                 rec[0] += 1
@@ -155,12 +160,16 @@ def main(run):
                 rollups.append({"window_start_s": int(bucket * 5), "metric": key, "frames": len(values),
                     "mean": statistics.mean(values), "p95": values[math.ceil(.95 * len(values)) - 1]})
     write(run / "frame-budget-5s.csv", rollups)
-    write(run / "readback-5s.csv", [
-        {"window_start_s": bucket * 5, "point": point, "resource": resource,
-         "calls_per_frame": n / len(buckets[bucket]), "ms_per_frame": ticks * scale / len(buckets[bucket]),
-         "bytes_per_call": size / n if n else None}
-        for (bucket, point, resource), (n, ticks, size) in sorted(readback_buckets.items())
-    ])
+    readback_rows = []
+    for (bucket, point, resource), per_frame in sorted(readback_buckets.items()):
+        n = len(buckets[bucket])
+        calls, ticks, size = map(sum, zip(*per_frame.values()))
+        per_frame_ticks = sorted([0] * (n - len(per_frame)) + [rec[1] for rec in per_frame.values()])
+        readback_rows.append({"window_start_s": bucket * 5, "point": point, "resource": resource,
+                              "calls_per_frame": calls / n, "ms_per_frame": ticks * scale / n,
+                              "p95_ms_per_frame": per_frame_ticks[math.ceil(.95 * n)-1] * scale,
+                              "bytes_per_call": size / calls if calls else None})
+    write(run / "readback-5s.csv", readback_rows)
     for row in rollups:
         if row["window_start_s"] == -5:
             print(f'{row["metric"]:24} {row["mean"]:8.2f} {row["p95"]:8.2f}   n={row["frames"]}')
