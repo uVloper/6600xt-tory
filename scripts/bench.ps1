@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$WarmCache,
     [Parameter(Mandatory)][string]$GameDir,
     [string]$OutputDir,
-    [Parameter(Mandatory)][ValidateRange(1, 1048576)][double]$StandardCommitMiB
+    [ValidateSet(4350,4800)][int]$L1BudgetMiB,
+    [switch]$StopAtMeasurement
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,7 +17,7 @@ $run = "$Build-$(Get-Date -Format 'yyyyMMdd-HHmmss-fff')-$([Guid]::NewGuid().ToS
 $runDir = Join-Path $OutputDir $run
 $cachePath = Join-Path (Join-Path $env:LOCALAPPDATA 'VIctory') "bench-$run"
 $results = Join-Path $OutputDir 'results.tsv'
-$header = "build`tto_3d_s`t3d_s`tpeak_commit_mib`tpeak_commit_pct`tpeak_private_mib`tmedian_fps`tpages_input_avg_s`tavg_dropped_per_frame`treason`tinitial_commit_mib`tinitial_free_ram_mib`tcommit_growth_mib`tlog_errors`trun`tcommit_30s_mib`tcommit_50s_mib`tcommit_60s_mib`tcommit_3d_plus20s_mib`tload_slope_30_to_60_mib_s"
+$header = "build`tto_3d_s`t3d_s`tpeak_commit_mib`tpeak_commit_pct`tpeak_private_mib`tmedian_fps`tpages_input_avg_s`tavg_dropped_per_frame`treason`tinitial_commit_mib`tinitial_free_ram_mib`tcommit_growth_mib`tlog_errors`trun`tcommit_30s_mib`tcommit_50s_mib`tcommit_60s_mib`tcommit_3d_plus20s_mib`tload_slope_30_to_60_mib_s`tdelta_commit_30s_mib`tdelta_commit_50s_mib`tdelta_commit_60s_mib`tdelta_commit_3d_plus20s_mib`tfps_3d_first20s`tevictions_per_second"
 $mutex = [Threading.Mutex]::new($false, 'Local\VictoryRx6600Regression')
 $owns = $false
 $process = $null
@@ -28,6 +29,8 @@ $environmentChanged = $false
 $fps = [Collections.Generic.List[double]]::new()
 $paging = [Collections.Generic.List[double]]::new()
 $dropped = [Collections.Generic.List[double]]::new()
+$windowFPS = [Collections.Generic.List[double]]::new()
+$evictions = 0L
 $commitTimes = [Collections.Generic.List[double]]::new()
 $commitMiB = [Collections.Generic.List[double]]::new()
 $framePattern = [regex]'(?<stamp>\d{4}-\d\d-\d\dT[\d:.]+Z).*?(?<fps>\d+(?:\.\d+)?) fps, [\d.]+ ms/frame \((?<cpu>[\d.]+) preparing: .*?; (?<gpu>[\d.]+) on the GPU; .*?\), (?<draws>\d+) draws/frame, dropped (?<drop>\d+) without a host pipeline'
@@ -122,6 +125,20 @@ function Get-CommitAt([double]$Seconds) {
     return $commitMiB[$before] + ($commitMiB[$after] - $commitMiB[$before]) * $fraction
 }
 
+function Save-Processes([string]$Path) {
+    Get-Process | Sort-Object PrivateMemorySize64 -Descending |
+        Select-Object -First 10 Name,Id,PrivateMemorySize64,WorkingSet64 |
+        Export-Csv -LiteralPath $Path -NoTypeInformation
+}
+
+function Get-Median($Values) {
+    if (!$Values.Count) { return }
+    $sorted = $Values.ToArray()
+    [Array]::Sort($sorted)
+    return ($sorted[[int][math]::Floor(($sorted.Length - 1) / 2)] +
+        $sorted[[int][math]::Floor($sorted.Length / 2)]) / 2
+}
+
 function Save-Result([string]$Line) {
     if (!(Test-Path -LiteralPath $results)) { Set-Content -LiteralPath $results -Value $header -Encoding UTF8 }
     Add-Content -LiteralPath $results -Value $Line -Encoding UTF8
@@ -143,12 +160,31 @@ try {
     foreach ($dll in @('dxcompiler.dll', 'dxil.dll')) {
         if (!(Test-Path -LiteralPath (Join-Path (Split-Path $exe) $dll))) { throw "$dll missing next to the executable." }
     }
-    & "$env:WINDIR\System32\robocopy.exe" $seed $cachePath /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP > (Join-Path $runDir 'cache-copy.log')
-    if ($LASTEXITCODE -ge 8) { throw "Cache copy failed ($LASTEXITCODE)." }
+    $admissionClock = [Diagnostics.Stopwatch]::StartNew()
+    $cacheCopied = $false
+    do {
+        $launchMemory = [VictoryBenchMemory]::Read()
+        if ($launchMemory[0] -le (20500 * 1MB)) {
+            if ($cacheCopied) { break }
+            & "$env:WINDIR\System32\robocopy.exe" $seed $cachePath /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP > (Join-Path $runDir 'cache-copy.log')
+            if ($LASTEXITCODE -ge 8) { throw "Cache copy failed ($LASTEXITCODE)." }
+            $cacheCopied = $true
+            continue
+        }
+        $attempt = [int]$admissionClock.Elapsed.TotalSeconds
+        Save-Processes (Join-Path $runDir "processes-refused-${attempt}s.csv")
+        if ($admissionClock.Elapsed.TotalSeconds -ge 1800) {
+            Save-Result (("{0}`t`t`t`t`t`t`t`t`tnao_admitida`t{1:F2}`t{2:F2}`t`t0`t{3}" -f $Build,($launchMemory[0]/1MB),($launchMemory[2]/1MB),$run) + ("`t" * 11))
+            $recorded = $true
+            return
+        }
+        Start-Sleep -Seconds ([int][math]::Ceiling([math]::Min(60,1800-$admissionClock.Elapsed.TotalSeconds)))
+    } while ($true)
     Get-ChildItem Env:VICTORY_* | ForEach-Object { $original[$_.Name] = $_.Value }
     $environmentChanged = $true
     Get-ChildItem Env:VICTORY_* | ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
     $settings.VICTORY_D3D12_HEAP_STATS = Join-Path $runDir 'd3d12-heaps.csv'
+    if ($L1BudgetMiB) { $settings.VICTORY_L1_BUDGET_MIB = [string]$L1BudgetMiB }
     foreach ($key in $settings.Keys) { Set-Item -LiteralPath ('Env:' + $key) -Value $settings[$key] }
     $stdout = Join-Path $runDir 'stdout.log'
     $stderr = Join-Path $runDir 'stderr.log'
@@ -161,17 +197,10 @@ try {
     $telemetry.WriteLine('elapsed_s,total_bytes,limit_bytes,private_bytes,working_set_bytes,free_ram_bytes,under_768_mib,pages_input_s,page_faults_s')
     $frames.WriteLine('elapsed_s,fps,cpu_preparing_ms,gpu_ms,draws_per_frame,dropped_per_frame')
     $m = Get-CimInstance Win32_PerfRawData_PerfOS_Memory
-    Get-Process | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 10 Name,Id,PrivateMemorySize64,WorkingSet64 |
-        Export-Csv -LiteralPath (Join-Path $runDir 'processes.csv') -NoTypeInformation
-    $launchMemory = [VictoryBenchMemory]::Read()
+    Save-Processes (Join-Path $runDir 'processes.csv')
     $initialCommit = $launchMemory[0] / 1MB
     $initialFreeRam = $launchMemory[2] / 1MB
     $telemetry.WriteLine(('0.000,{0},{1},0,0,{2},{3},,' -f $launchMemory[0],$launchMemory[1],$launchMemory[2],([int]($launchMemory[2] -lt 768MB))))
-    if ([math]::Abs($initialCommit - $StandardCommitMiB) -gt 300) {
-        Save-Result (("{0}`t`t`t`t`t`t`t`t`tdescartado_initial_commit`t{1:F2}`t{2:F2}`t`t0`t{3}" -f $Build,$initialCommit,$initialFreeRam,$run) + ("`t" * 5))
-        $recorded = $true
-        exit 2
-    }
     $commitTimes.Add(0.0)
     $commitMiB.Add($initialCommit)
     $peak = $initialCommit
@@ -217,6 +246,7 @@ try {
                 $diskFull = $diskFull -or $diskFullPattern.IsMatch($line)
                 $deviceLost = $deviceLost -or ($line -match 'device (removed|hung)')
             }
+            if ($line -cmatch 'l1_budget_evictions=(\d+)') { $evictions += [long]$Matches[1] }
             if (!$line.Contains(' draws/frame,')) { continue }
             $match = $framePattern.Match($line)
             if (!$match.Success) { continue }
@@ -229,6 +259,7 @@ try {
                 if ($null -eq $first3D) { $first3D = $t }
                 $last3D = $t
                 $fps.Add($f)
+                if ($t -le $first3D + 20) { $windowFPS.Add($f) }
                 $dropped.Add($drop)
             }
         }
@@ -251,6 +282,9 @@ try {
             if ($null -eq $first3D) { $reason = "descartado_before_3d_$reason" }
         } elseif ($null -eq $first3D -and $elapsed -ge 180) {
             $reason = 'descartado_startup_timeout'
+        } elseif ($StopAtMeasurement -and $null -ne $first3D -and
+            $elapsed -gt [math]::Max(60, $first3D + 20) -and $last3D -ge ($first3D + 18)) {
+            $reason = 'medida_3d_plus20'
         } elseif ($null -ne $first3D -and $elapsed -ge ($first3D + 600)) {
             $reason = if (($elapsed - $last3D) -le 10) { 'benchmark_timeout_10m_3d' } else { 'benchmark_timeout_3d_interrupted' }
         }
@@ -259,9 +293,7 @@ try {
     $seconds3d = if ($reason -eq 'benchmark_timeout_10m_3d') { 600.0 } elseif ($null -ne $first3D) { $last3D - $first3D } else { 0.0 }
     $median = $avgDropped = $avgPages = $null
     if ($fps.Count) {
-        $values = $fps.ToArray()
-        [Array]::Sort($values)
-        $median = ($values[[int][math]::Floor(($values.Length - 1) / 2)] + $values[[int][math]::Floor($values.Length / 2)]) / 2
+        $median = Get-Median $fps
         $avgDropped = ($dropped | Measure-Object -Average).Average
     }
     if ($paging.Count) { $avgPages = ($paging | Measure-Object -Average).Average }
@@ -275,13 +307,22 @@ try {
     $commit60 = Get-CommitAt 60
     $commit3D20 = if ($null -ne $first3D) { Get-CommitAt ($first3D + 20) }
     $loadingSlope = if ($null -ne $commit30 -and $null -ne $commit60) { ($commit60 - $commit30) / 30 }
-    Save-Result ("{0}`t{1:F2}`t{2:F2}`t{3:F2}`t{4:F3}`t{5:F2}`t{6:F2}`t{7:F2}`t{8:F2}`t{9}`t{10:F2}`t{11:F2}`t{12:F2}`t{13}`t{14}`t{15:F2}`t{16:F2}`t{17:F2}`t{18:F2}`t{19:F2}" -f $Build,$first3D,$seconds3d,$peak,$peakPercent,$privatePeak,$median,$avgPages,$avgDropped,$reason,$initialCommit,$initialFreeRam,$growth,$logErrorCount,$run,$commit30,$commit50,$commit60,$commit3D20,$loadingSlope)
+    if ($null -eq $commit30 -or $null -eq $commit50 -or $null -eq $commit60 -or $null -eq $commit3D20) {
+        $reason = "sem_ponto_de_medida_$reason"
+    }
+    $delta30 = if ($null -ne $commit30) { $commit30 - $initialCommit }
+    $delta50 = if ($null -ne $commit50) { $commit50 - $initialCommit }
+    $delta60 = if ($null -ne $commit60) { $commit60 - $initialCommit }
+    $delta3D20 = if ($null -ne $commit3D20) { $commit3D20 - $initialCommit }
+    $fps20 = Get-Median $windowFPS
+    $evictionRate = if ($L1BudgetMiB -and $elapsed -gt 0) { $evictions / $elapsed }
+    Save-Result ("{0}`t{1:F2}`t{2:F2}`t{3:F2}`t{4:F3}`t{5:F2}`t{6:F2}`t{7:F2}`t{8:F2}`t{9}`t{10:F2}`t{11:F2}`t{12:F2}`t{13}`t{14}`t{15:F2}`t{16:F2}`t{17:F2}`t{18:F2}`t{19:F2}`t{20:F2}`t{21:F2}`t{22:F2}`t{23:F2}`t{24:F2}`t{25:F3}" -f $Build,$first3D,$seconds3d,$peak,$peakPercent,$privatePeak,$median,$avgPages,$avgDropped,$reason,$initialCommit,$initialFreeRam,$growth,$logErrorCount,$run,$commit30,$commit50,$commit60,$commit3D20,$loadingSlope,$delta30,$delta50,$delta60,$delta3D20,$fps20,$evictionRate)
     $recorded = $true
 } catch {
     if ($owns -and (Test-Path -LiteralPath $OutputDir)) {
         $stopPath = Join-Path $OutputDir 'STOP.txt'
         if (!(Test-Path -LiteralPath $stopPath)) { "$($_.Exception.Message) See $runDir." | Set-Content -LiteralPath $stopPath }
-        if (!$recorded) { Save-Result ($Build + ("`t" * 9) + 'stop_benchmark_error' + ("`t" * 5) + $run + ("`t" * 5)) }
+        if (!$recorded) { Save-Result ($Build + ("`t" * 9) + 'stop_benchmark_error' + ("`t" * 5) + $run + ("`t" * 11)) }
     }
     throw
 } finally {
