@@ -47,12 +47,13 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let texture_limit = if crate::heap_accounting::l1_tight() { 0 } else { limit };
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+        pool.reclaim(tick, texture_limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
@@ -215,7 +216,8 @@ struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    resting: VecDeque<(u64, u64, Piece)>,
+    texture_pool: bool,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -224,7 +226,7 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), texture_pool: false, spare: 0, most, retry_growth_at: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -320,7 +322,13 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        let (time, fence) = if self.texture_pool && crate::heap_accounting::l1_limit().is_some() {
+            let (started, _) = crate::host::submissions();
+            (now, started)
+        } else {
+            (now + REST, 0)
+        };
+        self.resting.push_back((time, fence, piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -331,8 +339,9 @@ impl<B: Clone> Pool<B> {
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
-            && ready <= now
+        let (_, finished) = crate::host::submissions();
+        while let Some(&(ready, fence, piece)) = self.resting.front()
+            && ready <= now && fence <= finished
         {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
@@ -345,13 +354,18 @@ impl<B: Clone> Pool<B> {
         let previous = std::mem::replace(&mut self.spare, most);
         if sweep || any || most < previous {
             let mut spare = 0;
+            let mut evictions = 0;
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
                     spare += 1;
                     if spare > most {
                         *block = None;
+                        evictions += 1;
                     }
                 }
+            }
+            if evictions != 0 && self.texture_pool && crate::heap_accounting::l1_limit().is_some() {
+                tracing::info!("l1_budget_evictions={evictions} released empty texture heaps");
             }
         }
     }
@@ -367,7 +381,8 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool { texture_pool: true, ..Pool::new(SPARE_KEPT) });
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {

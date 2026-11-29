@@ -3,6 +3,69 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{Interface, Result};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const MIB: u64 = 1 << 20;
+static L1_LIVE: AtomicU64 = AtomicU64::new(0);
+static L1_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static DEFERRED_ON_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn take_l1_deferral() -> bool {
+    DEFERRED_ON_THREAD.replace(false)
+}
+
+pub(crate) fn l1_limit() -> Option<u64> {
+    static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
+    *LIMIT.get_or_init(|| std::env::var("VICTORY_L1_BUDGET_MIB").ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&value| value != 0)
+        .and_then(|value| value.checked_mul(MIB)))
+}
+
+pub(crate) fn l1_tight() -> bool {
+    l1_limit().is_some_and(|limit| limit.saturating_sub(L1_LIVE.load(Ordering::Relaxed)) < 128 * MIB)
+}
+
+pub(crate) fn l1_deferred() -> windows::core::HRESULT {
+    windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING
+}
+
+fn physical_pool(device: &ID3D12Device, p: &D3D12_HEAP_PROPERTIES) -> D3D12_MEMORY_POOL {
+    if p.Type == D3D12_HEAP_TYPE_CUSTOM {
+        return p.MemoryPoolPreference;
+    }
+    // SAFETY: a query for the physical properties of this heap type.
+    unsafe { device.GetCustomHeapProperties(p.CreationNodeMask, p.Type) }.MemoryPoolPreference
+}
+
+struct Reservation(u64);
+
+impl Reservation {
+    fn take(limit: Option<u64>, bytes: u64) -> Result<Option<Self>> {
+        let Some(limit) = limit else { return Ok(None) };
+        if L1_LIVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |live|
+            live.checked_add(bytes).filter(|&next| next <= limit)
+        ).is_err() {
+            DEFERRED_ON_THREAD.set(true);
+            let deferred = L1_DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;
+            if deferred.is_power_of_two() {
+                tracing::info!(deferred, bytes, live = L1_LIVE.load(Ordering::Relaxed), limit, "L1 allocation deferred");
+            }
+            return Err(windows::core::Error::from_hresult(l1_deferred()));
+        }
+        Ok(Some(Self(bytes)))
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        L1_LIVE.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
 
 pub(crate) trait CountedAllocations {
     unsafe fn create_counted_heap<T: Interface>(
@@ -28,15 +91,23 @@ impl CountedAllocations for ID3D12Device {
         desc: *const D3D12_HEAP_DESC,
         out: *mut Option<T>,
     ) -> Result<()> {
+        // SAFETY: the input descriptor is valid by the caller's contract.
+        let accounting = unsafe { desc.as_ref() }.filter(|_| !out.is_null())
+            .filter(|_| l1_limit().is_some() || telemetry::enabled());
+        let limit = accounting
+            .filter(|d| physical_pool(self, &d.Properties) == D3D12_MEMORY_POOL_L1)
+            .and(l1_limit());
+        let reservation = Reservation::take(limit, accounting.map_or(0, |d| d.SizeInBytes))?;
         // SAFETY: identical arguments and contract to CreateHeap.
         unsafe { self.CreateHeap(desc, out) }?;
-        #[cfg(feature = "diagnostics")]
-        if enabled()
-            // SAFETY: a successful call with an output initializes it.
-            && let Some((desc, object)) = unsafe { desc.as_ref().zip(out.as_ref().and_then(Option::as_ref)) }
-        {
+        // SAFETY: a successful call with an output initializes it.
+        if let Some((desc, object)) = accounting.zip(unsafe { out.as_ref().and_then(Option::as_ref) }) {
             let texture = desc.Flags.0 & D3D12_HEAP_FLAG_DENY_BUFFERS.0 != 0;
-            count(self, &desc.Properties, desc.SizeInBytes, 0, texture, object);
+            if let Err(error) = telemetry::count(self, &desc.Properties, desc.SizeInBytes, 0, texture, object, reservation) {
+                // SAFETY: the caller owns this initialized output slot.
+                unsafe { *out = None };
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -50,25 +121,30 @@ impl CountedAllocations for ID3D12Device {
         clear: Option<*const D3D12_CLEAR_VALUE>,
         out: *mut Option<T>,
     ) -> Result<()> {
+        // SAFETY: the input descriptors are valid by the caller's contract.
+        let accounting = unsafe { heap.as_ref().zip(desc.as_ref()) }
+            .filter(|_| !out.is_null())
+            .filter(|_| l1_limit().is_some() || telemetry::enabled());
+        let limit = accounting
+            .filter(|(heap, _)| physical_pool(self, heap) == D3D12_MEMORY_POOL_L1)
+            .and(l1_limit());
+        let allocation_size = |heap: &D3D12_HEAP_PROPERTIES, desc: &D3D12_RESOURCE_DESC| {
+            // SAFETY: a query of the allocation size for the passed description.
+            unsafe { self.GetResourceAllocationInfo(heap.VisibleNodeMask, &[*desc]) }.SizeInBytes
+        };
+        let reserved_size = accounting.filter(|_| limit.is_some())
+            .map(|(heap, desc)| allocation_size(heap, desc));
+        let reservation = Reservation::take(limit, reserved_size.unwrap_or(0))?;
         // SAFETY: identical arguments and contract to CreateCommittedResource.
         unsafe { self.CreateCommittedResource(heap, flags, desc, state, clear, out) }?;
-        #[cfg(feature = "diagnostics")]
-        if enabled()
-            // SAFETY: a successful call with an output initializes it.
-            && let Some(((heap, desc), object)) = unsafe {
-                heap.as_ref().zip(desc.as_ref()).zip(out.as_ref().and_then(Option::as_ref))
+        // SAFETY: a successful call with an output initializes it.
+        if let Some(((heap, desc), object)) = accounting.zip(unsafe { out.as_ref().and_then(Option::as_ref) }) {
+            let bytes = reserved_size.unwrap_or_else(|| allocation_size(heap, desc));
+            if let Err(error) = telemetry::count(self, heap, bytes, 1, desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER, object, reservation) {
+                // SAFETY: the caller owns this initialized output slot.
+                unsafe { *out = None };
+                return Err(error);
             }
-        {
-            // SAFETY: the descriptor was just accepted on this device.
-            let info = unsafe { self.GetResourceAllocationInfo(heap.VisibleNodeMask, &[*desc]) };
-            count(
-                self,
-                heap,
-                info.SizeInBytes,
-                1,
-                desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER,
-                object,
-            );
         }
         Ok(())
     }
@@ -82,19 +158,17 @@ pub(crate) fn shadow_window<T>(make: impl FnOnce() -> T) -> T {
     make()
 }
 
-#[cfg(feature = "diagnostics")]
-use telemetry::{count, enabled};
-
-#[cfg(feature = "diagnostics")]
 mod telemetry {
     use super::*;
     use std::ffi::c_void;
+    #[cfg(feature = "diagnostics")]
     use std::io::{BufWriter, Write};
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU32;
+    #[cfg(feature = "diagnostics")]
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use windows::core::{GUID, HRESULT, IUnknown};
 
+    #[cfg(feature = "diagnostics")]
     const TYPES: [&str; 6] = [
         "OTHER",
         "DEFAULT",
@@ -103,7 +177,9 @@ mod telemetry {
         "CUSTOM",
         "GPU_UPLOAD",
     ];
+    #[cfg(feature = "diagnostics")]
     const POOLS: [&str; 3] = ["UNKNOWN", "L0", "L1"];
+    #[cfg(feature = "diagnostics")]
     const APIS: [&str; 2] = ["CreateHeap", "CreateCommittedResource"];
 
     #[derive(Default)]
@@ -115,6 +191,7 @@ mod telemetry {
         missing: AtomicU64,
     }
 
+    #[cfg(feature = "diagnostics")]
     impl Counts {
         const fn zero() -> Self {
             Self {
@@ -127,6 +204,7 @@ mod telemetry {
         }
     }
 
+    #[cfg(feature = "diagnostics")]
     static ROWS: [[[[[Counts; 2]; 2]; 3]; 6]; 2] =
         [const { [const { [const { [const { [const { Counts::zero() }; 2] }; 2] }; 3] }; 6] }; 2];
 
@@ -134,6 +212,7 @@ mod telemetry {
         static SHADOW_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
+    #[cfg(feature = "diagnostics")]
     pub(super) fn with_shadow_window<T>(make: impl FnOnce() -> T) -> T {
         struct Restore(bool);
         impl Drop for Restore {
@@ -145,6 +224,10 @@ mod telemetry {
         make()
     }
 
+    #[cfg(not(feature = "diagnostics"))]
+    pub(super) fn enabled() -> bool { false }
+
+    #[cfg(feature = "diagnostics")]
     pub(super) fn enabled() -> bool {
         static RUNNING: OnceLock<bool> = OnceLock::new();
         *RUNNING.get_or_init(|| {
@@ -166,6 +249,7 @@ mod telemetry {
         })
     }
 
+    #[cfg(feature = "diagnostics")]
     fn sample(mut file: BufWriter<std::fs::File>) -> std::io::Result<()> {
         writeln!(
             file,
@@ -216,6 +300,7 @@ mod telemetry {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn count<T: Interface>(
         device: &ID3D12Device,
         properties: &D3D12_HEAP_PROPERTIES,
@@ -223,57 +308,70 @@ mod telemetry {
         api: usize,
         texture: bool,
         object: &T,
-    ) {
-        let kind = usize::try_from(properties.Type.0)
-            .ok()
-            .filter(|&index| index < TYPES.len())
-            .unwrap_or(0);
-        let pool = if properties.Type == D3D12_HEAP_TYPE_CUSTOM {
-            properties.MemoryPoolPreference
-        } else {
-            // SAFETY: query the device's effective pool for the accepted heap type.
-            unsafe { device.GetCustomHeapProperties(properties.CreationNodeMask, properties.Type) }
-                .MemoryPoolPreference
-        };
-        let pool = match pool {
-            D3D12_MEMORY_POOL_L0 => 1,
-            D3D12_MEMORY_POOL_L1 => 2,
-            _ => 0,
-        };
-        let row = &ROWS[api][kind][pool][usize::from(texture)][usize::from(SHADOW_WINDOW.get())];
-        row.created.fetch_add(1, Ordering::Relaxed);
-        if bytes == u64::MAX {
-            row.missing.fetch_add(1, Ordering::Relaxed);
-            return;
+        reservation: Option<Reservation>,
+    ) -> Result<()> {
+        #[cfg(feature = "diagnostics")]
+        let row = enabled().then(|| {
+            let kind = usize::try_from(properties.Type.0).ok()
+                .filter(|&index| index < TYPES.len()).unwrap_or(0);
+            let pool = match physical_pool(device, properties) {
+                D3D12_MEMORY_POOL_L0 => 1,
+                D3D12_MEMORY_POOL_L1 => 2,
+                _ => 0,
+            };
+            &ROWS[api][kind][pool][usize::from(texture)][usize::from(SHADOW_WINDOW.get())]
+        });
+        #[cfg(not(feature = "diagnostics"))]
+        let row: Option<&'static Counts> = { let _ = (device, properties, api, texture); None };
+        if let Some(row) = row {
+            row.created.fetch_add(1, Ordering::Relaxed);
+            if bytes == u64::MAX {
+                row.missing.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            row.bytes_created.fetch_add(bytes, Ordering::Relaxed);
         }
-        row.bytes_created.fetch_add(bytes, Ordering::Relaxed);
-        let Ok(object) = object.cast::<ID3D12Object>() else {
-            row.missing.fetch_add(1, Ordering::Relaxed);
-            return;
+        if row.is_none() && reservation.is_none() {
+            return Ok(());
+        }
+        let enforced = reservation.is_some();
+        let object = match object.cast::<ID3D12Object>() {
+            Ok(object) => object,
+            Err(error) if enforced => return Err(error),
+            Err(_) => {
+                if let Some(row) = row { row.missing.fetch_add(1, Ordering::Relaxed); }
+                return Ok(());
+            }
         };
-        row.live.fetch_add(1, Ordering::Relaxed);
-        row.bytes_live.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(row) = row {
+            row.live.fetch_add(1, Ordering::Relaxed);
+            row.bytes_live.fetch_add(bytes, Ordering::Relaxed);
+        }
         const KEY: GUID = GUID::from_u128(0x9fac38b3_7cec_4ca4_a108_823aced19208);
         let notice = Box::into_raw(Box::new(Notice {
             methods: &METHODS.0,
             references: AtomicU32::new(1),
             row,
             bytes,
+            _reservation: reservation,
         }));
         // SAFETY: notice is an IUnknown with one reference; the resource
         // takes its own reference, released only on destruction.
         let notice = unsafe { IUnknown::from_raw(notice.cast()) };
-        if unsafe { object.SetPrivateDataInterface(&KEY, &notice) }.is_err() {
-            row.missing.fetch_add(1, Ordering::Relaxed);
+        if let Err(error) = unsafe { object.SetPrivateDataInterface(&KEY, &notice) } {
+            if let Some(row) = row { row.missing.fetch_add(1, Ordering::Relaxed); }
+            if enforced { return Err(error); }
         }
+        Ok(())
     }
 
     #[repr(C)]
     struct Notice {
         methods: &'static [*const (); 3],
         references: AtomicU32,
-        row: &'static Counts,
+        row: Option<&'static Counts>,
         bytes: u64,
+        _reservation: Option<Reservation>,
     }
 
     struct Methods([*const (); 3]);
@@ -326,11 +424,10 @@ mod telemetry {
         if left == 0 {
             // SAFETY: this was its last reference.
             let notice = unsafe { Box::from_raw(this.cast::<Notice>()) };
-            notice.row.live.fetch_sub(1, Ordering::Relaxed);
-            notice
-                .row
-                .bytes_live
-                .fetch_sub(notice.bytes, Ordering::Relaxed);
+            if let Some(row) = notice.row {
+                row.live.fetch_sub(1, Ordering::Relaxed);
+                row.bytes_live.fetch_sub(notice.bytes, Ordering::Relaxed);
+            }
         }
         left
     }

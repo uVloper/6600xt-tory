@@ -1588,12 +1588,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 base = base_level(&r.desc, first);
             }
         }
+        crate::heap_accounting::take_l1_deferral();
         let texture = match texture {
             Some(texture) => Some(texture),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
+        let deferred = crate::heap_accounting::take_l1_deferral();
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            if !deferred {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -2549,7 +2553,9 @@ fn host_texture_as(
     };
     if let Err(e) = &made {
         crate::residency::allocation_error(&e);
-        tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
+        if e.code() != crate::heap_accounting::l1_deferred() {
+            tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
+        }
     }
     if !reserved
         && made.is_ok()
