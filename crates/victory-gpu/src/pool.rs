@@ -381,8 +381,11 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> =
-    Mutex::new(Pool { texture_pool: true, ..Pool::new(SPARE_KEPT) });
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new({
+    let mut pool = Pool::new(SPARE_KEPT);
+    pool.texture_pool = true;
+    pool
+});
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
