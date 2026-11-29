@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$WarmCache,
     [Parameter(Mandatory)][string]$GameDir,
     [string]$OutputDir,
-    [ValidateSet(4350,4800)][int]$L1BudgetMiB,
+    [ValidateSet(3300,3800,4350,4800)][int]$L1BudgetMiB,
     [switch]$StopAtMeasurement
 )
 
@@ -17,7 +17,7 @@ $run = "$Build-$(Get-Date -Format 'yyyyMMdd-HHmmss-fff')-$([Guid]::NewGuid().ToS
 $runDir = Join-Path $OutputDir $run
 $cachePath = Join-Path (Join-Path $env:LOCALAPPDATA 'VIctory') "bench-$run"
 $results = Join-Path $OutputDir 'results.tsv'
-$header = "build`tto_3d_s`t3d_s`tpeak_commit_mib`tpeak_commit_pct`tpeak_private_mib`tmedian_fps`tpages_input_avg_s`tavg_dropped_per_frame`treason`tinitial_commit_mib`tinitial_free_ram_mib`tcommit_growth_mib`tlog_errors`trun`tcommit_30s_mib`tcommit_50s_mib`tcommit_60s_mib`tcommit_3d_plus20s_mib`tload_slope_30_to_60_mib_s`tdelta_commit_30s_mib`tdelta_commit_50s_mib`tdelta_commit_60s_mib`tdelta_commit_3d_plus20s_mib`tfps_3d_first20s`tevictions_per_second"
+$header = "build`tto_3d_s`t3d_s`tpeak_commit_mib`tpeak_commit_pct`tpeak_private_mib`tmedian_fps`tpages_input_avg_s`tavg_dropped_per_frame`treason`tinitial_commit_mib`tinitial_free_ram_mib`tcommit_growth_mib`tlog_errors`trun`tcommit_30s_mib`tcommit_50s_mib`tcommit_60s_mib`tcommit_3d_plus20s_mib`tload_slope_30_to_60_mib_s`tdelta_commit_30s_mib`tdelta_commit_50s_mib`tdelta_commit_60s_mib`tdelta_commit_3d_plus20s_mib`tfps_3d_first20s`tevictions_per_second`tcommit_end_mib`tcommit_growth_after_3d_plus20s_mib"
 $mutex = [Threading.Mutex]::new($false, 'Local\VictoryRx6600Regression')
 $owns = $false
 $process = $null
@@ -180,12 +180,12 @@ try {
     $cacheCopied = $false
     do {
         $launchMemory = [VictoryBenchMemory]::Read()
-        if ($launchMemory[0] -le (20500 * 1MB)) {
+        if ($launchMemory[0] -le (21000 * 1MB)) {
             if ($cacheCopied) {
                 $m = Get-CimInstance Win32_PerfRawData_PerfOS_Memory
                 Save-Processes (Join-Path $runDir 'processes.csv')
                 $launchMemory = [VictoryBenchMemory]::Read()
-                if ($launchMemory[0] -le (20500 * 1MB)) { break }
+                if ($launchMemory[0] -le (21000 * 1MB)) { break }
             } else {
                 & "$env:WINDIR\System32\robocopy.exe" $seed $cachePath /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP > (Join-Path $runDir 'cache-copy.log')
                 if ($LASTEXITCODE -ge 8) { throw "Cache copy failed ($LASTEXITCODE)." }
@@ -195,12 +195,12 @@ try {
         }
         $attempt = [int]$admissionClock.Elapsed.TotalSeconds
         Save-Processes (Join-Path $runDir "processes-refused-${attempt}s.csv")
-        if ($admissionClock.Elapsed.TotalSeconds -ge 1800) {
-            Save-Result (("{0}`t`t`t`t`t`t`t`t`tnao_admitida`t{1:F2}`t{2:F2}`t`t0`t{3}" -f $Build,($launchMemory[0]/1MB),($launchMemory[2]/1MB),$run) + ("`t" * 11))
+        if ($admissionClock.Elapsed.TotalSeconds -ge 300) {
+            Save-Result (("{0}`t`t`t`t`t`t`t`t`tnao_admitida`t{1:F2}`t{2:F2}`t`t0`t{3}" -f $Build,($launchMemory[0]/1MB),($launchMemory[2]/1MB),$run) + ("`t" * 13))
             $recorded = $true
             return
         }
-        Start-Sleep -Seconds ([int][math]::Ceiling([math]::Min(60,1800-$admissionClock.Elapsed.TotalSeconds)))
+        Start-Sleep -Seconds ([int][math]::Ceiling([math]::Min(60,300-$admissionClock.Elapsed.TotalSeconds)))
     } while ($true)
     $initialCommit = $launchMemory[0] / 1MB
     $initialFreeRam = $launchMemory[2] / 1MB
@@ -320,13 +320,15 @@ try {
     $delta3D20 = if ($null -ne $commit3D20) { $commit3D20 - $initialCommit }
     $fps20 = Get-Median $windowFPS
     $evictionRate = if ($L1BudgetMiB -and $elapsed -gt 0) { $evictions / $elapsed }
-    Save-Result ("{0}`t{1:F2}`t{2:F2}`t{3:F2}`t{4:F3}`t{5:F2}`t{6:F2}`t{7:F2}`t{8:F2}`t{9}`t{10:F2}`t{11:F2}`t{12:F2}`t{13}`t{14}`t{15:F2}`t{16:F2}`t{17:F2}`t{18:F2}`t{19:F2}`t{20:F2}`t{21:F2}`t{22:F2}`t{23:F2}`t{24:F2}`t{25:F3}" -f $Build,$first3D,$seconds3d,$peak,$peakPercent,$privatePeak,$median,$avgPages,$avgDropped,$reason,$initialCommit,$initialFreeRam,$growth,$logErrorCount,$run,$commit30,$commit50,$commit60,$commit3D20,$loadingSlope,$delta30,$delta50,$delta60,$delta3D20,$fps20,$evictionRate)
+    $commitEnd = $commitMiB[$commitMiB.Count - 1]
+    $growthAfter3D20 = if ($null -ne $commit3D20) { $commitEnd - $commit3D20 }
+    Save-Result ("{0}`t{1:F2}`t{2:F2}`t{3:F2}`t{4:F3}`t{5:F2}`t{6:F2}`t{7:F2}`t{8:F2}`t{9}`t{10:F2}`t{11:F2}`t{12:F2}`t{13}`t{14}`t{15:F2}`t{16:F2}`t{17:F2}`t{18:F2}`t{19:F2}`t{20:F2}`t{21:F2}`t{22:F2}`t{23:F2}`t{24:F2}`t{25:F3}`t{26:F2}`t{27:F2}" -f $Build,$first3D,$seconds3d,$peak,$peakPercent,$privatePeak,$median,$avgPages,$avgDropped,$reason,$initialCommit,$initialFreeRam,$growth,$logErrorCount,$run,$commit30,$commit50,$commit60,$commit3D20,$loadingSlope,$delta30,$delta50,$delta60,$delta3D20,$fps20,$evictionRate,$commitEnd,$growthAfter3D20)
     $recorded = $true
 } catch {
     if ($owns -and (Test-Path -LiteralPath $OutputDir)) {
         $stopPath = Join-Path $OutputDir 'STOP.txt'
         if (!(Test-Path -LiteralPath $stopPath)) { "$($_.Exception.Message) See $runDir." | Set-Content -LiteralPath $stopPath }
-        if (!$recorded) { Save-Result ($Build + ("`t" * 9) + 'stop_benchmark_error' + ("`t" * 5) + $run + ("`t" * 11)) }
+        if (!$recorded) { Save-Result ($Build + ("`t" * 9) + 'stop_benchmark_error' + ("`t" * 5) + $run + ("`t" * 13)) }
     }
     throw
 } finally {
