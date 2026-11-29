@@ -7,6 +7,7 @@ param(
     [ValidateSet(3300,3800,4350,4800)][int]$L1BudgetMiB,
     [switch]$StopAtMeasurement,
     [switch]$InteractiveProbe,
+    [switch]$ThreadCpu,
     [ValidateSet(32,64)][int]$InFlightLists = 32
 )
 
@@ -20,6 +21,11 @@ $runDir = Join-Path $OutputDir $run
 $cachePath = Join-Path (Join-Path $env:LOCALAPPDATA 'VIctory') "bench-$run"
 $results = Join-Path $OutputDir 'results.tsv'
 $header = "build`tto_3d_s`t3d_s`tpeak_commit_mib`tpeak_commit_pct`tpeak_private_mib`tmedian_fps`tpages_input_avg_s`tavg_dropped_per_frame`treason`tinitial_commit_mib`tinitial_free_ram_mib`tcommit_growth_mib`tlog_errors`trun`tcommit_30s_mib`tcommit_50s_mib`tcommit_60s_mib`tcommit_3d_plus20s_mib`tload_slope_30_to_60_mib_s`tdelta_commit_30s_mib`tdelta_commit_50s_mib`tdelta_commit_60s_mib`tdelta_commit_3d_plus20s_mib`tfps_3d_first20s`tevictions_per_second`tcommit_end_mib`tcommit_growth_after_3d_plus20s_mib"
+if ($ThreadCpu) {
+    if (!$InteractiveProbe) { throw '-ThreadCpu requires -InteractiveProbe.' }
+    Add-Type -Path (Join-Path $PSScriptRoot 'ThreadCpu.cs')
+}
+$threadCollector = $null
 $mutex = [Threading.Mutex]::new($false, 'Local\VictoryRx6600Regression')
 $owns = $false
 $process = $null
@@ -219,6 +225,10 @@ try {
     $null = $process.Handle
     $probeStart = $null
     $probeEnd = $null
+    if ($ThreadCpu) {
+        $threadCollector = [VictoryThreadCpu]::new($process, (Join-Path $runDir 'thread-cpu.csv'), $true)
+    }
+    $nextThreadSample = 0.0
     $probeGo = Join-Path $runDir 'start-probe'
     if ($InteractiveProbe) { $process.Id | Set-Content -LiteralPath (Join-Path $runDir 'pid.txt') }
     $nextCounters = 5.0
@@ -229,8 +239,16 @@ try {
             $probeStart = $elapsed
             $probeTicks = [Diagnostics.Stopwatch]::GetTimestamp()
             $probeEnd = $probeTicks + 180 * [Diagnostics.Stopwatch]::Frequency
-            [ordered]@{ start_qpc = $probeTicks; end_qpc = $probeEnd; start_elapsed_s = $probeStart } |
+            $nextThreadSample = $elapsed
+            [ordered]@{ start_qpc = $probeTicks; end_qpc = $probeEnd; start_elapsed_s = $probeStart
+                        start_filetime = [DateTime]::UtcNow.ToFileTimeUtc()
+                        qpc_frequency = [Diagnostics.Stopwatch]::Frequency
+                        logical_processors = [Environment]::ProcessorCount } |
                 ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $runDir 'probe-window.json')
+        }
+        if ($threadCollector -and $elapsed -ge $nextThreadSample) {
+            $threadCollector.Sample()
+            $nextThreadSample = $elapsed + 1
         }
         $memory = [VictoryBenchMemory]::Read()
         $process.Refresh()
@@ -315,6 +333,7 @@ try {
             $reason = if (($elapsed - $last3D) -le 10) { 'benchmark_timeout_10m_3d' } else { 'benchmark_timeout_3d_interrupted' }
         }
         if (!$reason) { Start-Sleep -Milliseconds 400 }
+        elseif ($threadCollector) { $threadCollector.Sample() }
     } until ($reason)
     $seconds3d = if ($reason -eq 'benchmark_timeout_10m_3d') { 600.0 } elseif ($reason -eq 'medida_3d_plus20') { [math]::Max(20.0, $last3D - $first3D) } elseif ($null -ne $first3D) { $last3D - $first3D } else { 0.0 }
     $median = $avgDropped = $avgPages = $null
@@ -358,6 +377,7 @@ try {
         Stop-Process -InputObject $process -Force
         [void]$process.WaitForExit(5000)
     }
+    if ($threadCollector) { $threadCollector.Dispose() }
     if ($frames) { $frames.Dispose() }
     if ($errorsLog) { $errorsLog.Dispose() }
     if ($telemetry) { $telemetry.Dispose() }
