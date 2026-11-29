@@ -3390,6 +3390,13 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     if done(&line) {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    let _probe = crate::timeline::probe::span(match why {
+        WHY_MOST => "queue_limit",
+        WHY_READ | WHY_STALE | WHY_VALUE | WHY_WRITES => "readback_wait",
+        WHY_FENCE => "sync_fence",
+        _ => "settle_other",
+    });
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
     let was_working = working(false);
@@ -3885,9 +3892,16 @@ fn read_backs(list: &HostList) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
+        #[cfg(feature = "diagnostics")]
+        let _probe = {
+            let (start, end) = back.range();
+            crate::timeline::probe::readback("texture_readback", start as u64, end.saturating_sub(start) as u64)
+        };
         crate::texback::land(back);
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+        #[cfg(feature = "diagnostics")]
+        let _probe = crate::timeline::probe::readback("linear_readback", *at as u64, row.saturating_mul(*rows) as u64);
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -4802,6 +4816,8 @@ impl Host {
                 Ok(after)
             })()
         };
+        #[cfg(feature = "diagnostics")]
+        crate::timeline::probe::finished_readback("relay_readback", waiting.elapsed(), total);
         let after = match ran {
             Ok(after) => after,
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)")),
@@ -5530,6 +5546,8 @@ impl Host {
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
+        let _probe = crate::timeline::probe::span("submission");
+        #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -5757,6 +5775,12 @@ impl Host {
             firsts.iter_mut().for_each(|first| *first += 1);
         }
         #[cfg(feature = "diagnostics")]
+        if !timing() && let Some((ahead, behind)) = stamps::probe_lists(self, *submitted + 1) {
+            lists.insert(0, Some(ahead));
+            lists.push(Some(behind));
+            firsts.iter_mut().for_each(|first| *first += 1);
+        }
+        #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
@@ -5839,6 +5863,8 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
+                        #[cfg(feature = "diagnostics")]
+                        let _probe = crate::timeline::probe::span("sync_fence");
                         wait_for_fence(&self.device, &self.fence, self.event, *submitted);
                         stood(started);
                         working(true);
@@ -9316,7 +9342,11 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            {
+                #[cfg(feature = "diagnostics")]
+                let _probe = crate::timeline::probe::span("present");
+                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());

@@ -5,7 +5,9 @@ param(
     [Parameter(Mandatory)][string]$GameDir,
     [string]$OutputDir,
     [ValidateSet(3300,3800,4350,4800)][int]$L1BudgetMiB,
-    [switch]$StopAtMeasurement
+    [switch]$StopAtMeasurement,
+    [switch]$InteractiveProbe,
+    [ValidateSet(32,64)][int]$InFlightLists = 32
 )
 
 $ErrorActionPreference = 'Stop'
@@ -77,11 +79,11 @@ $settings = @{
     VICTORY_ACTIVATE_RAYS = '0'
     VICTORY_RT_RESOLVE = '0'
     VICTORY_CARD_ROOM_FOR_BUFFERS = '0'
-    VICTORY_LATE_WAIT_LISTS = '32'
+    VICTORY_LATE_WAIT_LISTS = [string]$InFlightLists
     VICTORY_BURY_LAG = '2'
     VICTORY_INDIRECT_BATCH = '2'
 }
-$settings.VICTORY_KEYS = '20-21:Enter'
+if (!$InteractiveProbe) { $settings.VICTORY_KEYS = '20-21:Enter' }
 $settings.VICTORY_PAGE_POOL_FILE = '1'
 Add-Type @'
 using System;
@@ -165,6 +167,7 @@ try {
     Get-ChildItem Env:VICTORY_* | ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
     $settings.VICTORY_D3D12_HEAP_STATS = Join-Path $runDir 'd3d12-heaps.csv'
     if ($L1BudgetMiB) { $settings.VICTORY_L1_BUDGET_MIB = [string]$L1BudgetMiB }
+    if ($InteractiveProbe) { $settings.VICTORY_FRAME_PROBE = Join-Path $runDir 'frame-probe.csv' }
     foreach ($key in $settings.Keys) { Set-Item -LiteralPath ('Env:' + $key) -Value $settings[$key] }
     $stdout = Join-Path $runDir 'stdout.log'
     $stderr = Join-Path $runDir 'stderr.log'
@@ -214,10 +217,21 @@ try {
     $process = Start-Process -FilePath $exe -ArgumentList @('run', ('"' + $game + '"'), '--console', 'series-s', '--execute') `
         -WorkingDirectory $repo -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
     $null = $process.Handle
+    $probeStart = $null
+    $probeEnd = $null
+    $probeGo = Join-Path $runDir 'start-probe'
+    if ($InteractiveProbe) { $process.Id | Set-Content -LiteralPath (Join-Path $runDir 'pid.txt') }
     $nextCounters = 5.0
     $reason = $null
     do {
         $elapsed = $clock.Elapsed.TotalSeconds
+        if ($InteractiveProbe -and $null -eq $probeStart -and (Test-Path -LiteralPath $probeGo)) {
+            $probeStart = $elapsed
+            $probeTicks = [Diagnostics.Stopwatch]::GetTimestamp()
+            $probeEnd = $probeTicks + 180 * [Diagnostics.Stopwatch]::Frequency
+            [ordered]@{ start_qpc = $probeTicks; end_qpc = $probeEnd; start_elapsed_s = $probeStart } |
+                ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $runDir 'probe-window.json')
+        }
         $memory = [VictoryBenchMemory]::Read()
         $process.Refresh()
         $privateBytes = $workingBytes = $null
@@ -262,9 +276,11 @@ try {
             if ($draws -ge 100) {
                 if ($null -eq $first3D) { $first3D = $t }
                 $last3D = $t
-                $fps.Add($f)
-                if ($t -le $first3D + 20) { $windowFPS.Add($f) }
-                $dropped.Add($drop)
+                if (!$InteractiveProbe -or ($null -ne $probeStart -and $t -ge $probeStart -and $t -le $probeStart + 180)) {
+                    $fps.Add($f)
+                    if ($t -le $first3D + 20) { $windowFPS.Add($f) }
+                    $dropped.Add($drop)
+                }
             }
         }
         $pageInput = $faults = $null
@@ -284,6 +300,12 @@ try {
         if ($process.HasExited -and $offset -ge (Get-Item -LiteralPath $stderr).Length) {
             $reason = "exit_$($process.ExitCode)"
             if ($null -eq $first3D) { $reason = "descartado_before_3d_$reason" }
+        } elseif ($InteractiveProbe) {
+            if ($null -ne $probeEnd -and [Diagnostics.Stopwatch]::GetTimestamp() -ge $probeEnd) {
+                $reason = 'interactive_probe_180s'
+            } elseif ($null -eq $probeStart -and $elapsed -ge 600) {
+                $reason = 'interactive_probe_not_started'
+            }
         } elseif ($null -eq $first3D -and $elapsed -ge 180) {
             $reason = 'descartado_startup_timeout'
         } elseif ($StopAtMeasurement -and $null -ne $first3D -and

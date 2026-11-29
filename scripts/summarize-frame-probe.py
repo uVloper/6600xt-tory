@@ -1,0 +1,167 @@
+"""Write per-frame and five-second CSVs for an interactive frame probe."""
+
+import bisect
+import collections
+import csv
+import json
+import math
+import statistics
+import sys
+from pathlib import Path
+
+PRIORITY = (
+    "queue_limit", "sync_fence", "pso_wait", "texture_spin", "readback_wait",
+    "texture_readback", "linear_readback", "relay_readback", "settle_other",
+    "frame_pacing", "present", "submission", "translation", "sample_title", "sample_hle",
+    "other",
+)
+WORK = {"submission", "translation", "sample_title", "sample_hle"}
+READBACK = {"texture_readback", "linear_readback", "relay_readback"}
+
+
+def write(path, rows):
+    if not rows:
+        return
+    with path.open("w", newline="") as stream:
+        out = csv.DictWriter(stream, rows[0])
+        out.writeheader()
+        out.writerows(rows)
+
+
+def exclusive(start, stop, spans, gpu):
+    """Cut at every endpoint so the present-thread wall budget sums exactly."""
+    endpoints = collections.defaultdict(list)
+    endpoint = lambda at, kind, n: endpoints[at].append((kind, n))
+    endpoints[start]
+    endpoints[stop]
+    for left, right, kind in spans + [(a, b, "GPU") for a, b in gpu]:
+        left, right = max(left, start), min(right, stop)
+        if left < right:
+            endpoint(left, kind, 1)
+            endpoint(right, kind, -1)
+    active = collections.Counter()
+    result = collections.Counter()
+    before = start
+    for at in sorted(endpoints):
+        dt = at - before
+        if dt:
+            kind = next((k for k in PRIORITY if active[k]), "other")
+            result[kind] += dt
+            if active["GPU"]:
+                result["gpu_busy_in_wall"] += dt
+                if kind in WORK:
+                    result["gpu_cpu_overlap"] += dt
+        for kind, delta in endpoints[at]:
+            active[kind] += delta
+        before = at
+    return result
+
+
+def around(events, starts, start, end):
+    at = bisect.bisect_left(starts, start)
+    # Long operations spanning a frame remain observable.
+    return (event for event in events[
+        bisect.bisect_left(starts, start - LOOKBACK):bisect.bisect_left(starts, end, lo=at)
+    ] if event["end_ticks"] > start)
+
+
+def main(run):
+    with (run / "probe-window.json").open(encoding="utf-8-sig") as stream:
+        window = json.load(stream)
+    start, end = window["start_qpc"], window["end_qpc"]
+    with (run / "frame-probe.csv").open(encoding="utf-8") as stream:
+        frequency = int(stream.readline().split(",")[1])
+        entries = list(csv.DictReader(stream))
+    for event in entries:
+        for key in ("frame", "thread", "start_ticks", "end_ticks", "bytes"):
+            event[key] = int(event[key])
+    global LOOKBACK
+    LOOKBACK = frequency * 30
+    scale = 1000 / frequency
+    frames = sorted((e for e in entries if e["kind"] == "frame_end"), key=lambda e: e["start_ticks"])
+    valid = [(a, b) for a, b in zip(frames, frames[1:]) if a["start_ticks"] >= start and b["start_ticks"] <= end]
+    gpu_events = sorted((e for e in entries if e["kind"] == "gpu"), key=lambda e: e["start_ticks"])
+    gpu_starts = [e["start_ticks"] for e in gpu_events]
+    gpu_frames = collections.defaultdict(list)
+    for event in gpu_events:
+        gpu_frames[event["frame"]].append(event)
+    samples = collections.defaultdict(list)
+    intervals = collections.defaultdict(list)
+    readbacks = sorted((e for e in entries if e["kind"] in READBACK), key=lambda e: e["start_ticks"])
+    readback_starts = [e["start_ticks"] for e in readbacks]
+    for event in entries:
+        kind = event["kind"]
+        if kind.startswith("sample_"):
+            samples[event["thread"]].append(event)
+        elif kind in PRIORITY:
+            intervals[event["thread"]].append(event)
+    starts = {}
+    for thread, events in intervals.items():
+        events.sort(key=lambda e: e["start_ticks"])
+        starts[thread] = [e["start_ticks"] for e in events]
+    sample_spans = {}
+    sample_starts = {}
+    for thread, events in samples.items():
+        events.sort(key=lambda e: e["start_ticks"])
+        spans = []
+        cap = max(1, frequency // 333)  # Do not infer across long gaps.
+        for i, event in enumerate(events):
+            at = event["start_ticks"]
+            prev = events[i-1]["start_ticks"] if i else at
+            nxt = events[i+1]["start_ticks"] if i+1 < len(events) else at
+            spans.append({"kind": event["kind"], "start_ticks": max((prev+at)//2, at-cap),
+                          "end_ticks": min((nxt+at)//2, at+cap)})
+        sample_spans[thread] = spans
+        sample_starts[thread] = [e["start_ticks"] for e in spans]
+    all_frames, buckets = [], collections.defaultdict(list)
+    readback_buckets = collections.defaultdict(lambda: [0, 0, 0])
+    for previous, frame in valid:
+        a, b, thread = previous["start_ticks"], frame["start_ticks"], frame["thread"]
+        events = list(around(intervals.get(thread, []), starts.get(thread, []), a, b))
+        events += list(around(sample_spans.get(thread, []), sample_starts.get(thread, []), a, b))
+        spans = [(e["start_ticks"], e["end_ticks"], e["kind"]) for e in events]
+        gpu = [(e["start_ticks"], e["end_ticks"]) for e in around(gpu_events, gpu_starts, a, b)]
+        amounts = exclusive(a, b, spans, gpu)
+        stamped = gpu_frames[frame["frame"]]
+        gpu_span = (max((e["end_ticks"] for e in stamped), default=0) -
+                    min((e["start_ticks"] for e in stamped), default=0)) * scale if stamped else None
+        bucket = (b - start) // (frequency * 5)
+        row = {"frame": frame["frame"], "second": (b - start) / frequency,
+               "wall_ms": (b-a) * scale, **{k: amounts[k] * scale for k in PRIORITY},
+               "gpu_span_ms": gpu_span, "gpu_busy_in_wall_ms": amounts["gpu_busy_in_wall"] * scale,
+               "gpu_cpu_overlap_ms": amounts["gpu_cpu_overlap"] * scale, "lost_events": frame["bytes"]}
+        all_frames.append(row)
+        buckets[bucket].append(row)
+        for e in around(readbacks, readback_starts, a, b):
+            key = (bucket, e["kind"], e["resource"])
+            rec = readback_buckets[key]
+            rec[1] += min(e["end_ticks"], b) - max(e["start_ticks"], a)
+            if a <= e["start_ticks"] < b:
+                rec[0] += 1
+                rec[2] += e["bytes"]
+    write(run / "frame-budget.csv", all_frames)
+    rollups = []
+    for bucket, items in sorted({**buckets, -1: all_frames}.items()):
+        if not items:
+            continue
+        for key in items[0]:
+            if key in ("frame", "second"):
+                continue
+            values = sorted(r[key] for r in items if r[key] is not None)
+            if values:
+                rollups.append({"window_start_s": int(bucket * 5), "metric": key, "frames": len(values),
+                    "mean": statistics.mean(values), "p95": values[math.ceil(.95 * len(values)) - 1]})
+    write(run / "frame-budget-5s.csv", rollups)
+    write(run / "readback-5s.csv", [
+        {"window_start_s": bucket * 5, "point": point, "resource": resource,
+         "calls_per_frame": n / len(buckets[bucket]), "ms_per_frame": ticks * scale / len(buckets[bucket]),
+         "bytes_per_call": size / n if n else None}
+        for (bucket, point, resource), (n, ticks, size) in sorted(readback_buckets.items())
+    ])
+    for row in rollups:
+        if row["window_start_s"] == -5:
+            print(f'{row["metric"]:24} {row["mean"]:8.2f} {row["p95"]:8.2f}   n={row["frames"]}')
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))

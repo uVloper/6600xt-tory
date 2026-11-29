@@ -904,7 +904,10 @@ extern "system" fn present(
     crate::copystat::present_begins();
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]
-    crate::timeline::title_thread();
+    {
+        crate::timeline::title_thread();
+        crate::timeline::probe::present_thread();
+    }
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]
@@ -1052,6 +1055,7 @@ extern "system" fn present(
 /// Diagnostics: the title's present is over.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn frame_ends() {
+    crate::timeline::probe::frame_end();
     crate::timeline::presented();
     crate::faultbook::frame();
     crate::ab::presented(|switch, was, will| {

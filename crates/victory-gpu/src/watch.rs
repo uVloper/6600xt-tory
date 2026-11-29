@@ -2298,6 +2298,8 @@ pub(crate) fn change_over() {
     if now.is_multiple_of(2) {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    let _probe = crate::timeline::probe::span("texture_spin");
     let started = std::time::Instant::now();
     while changes() == now && started.elapsed().as_millis() < 2 {
         for _ in 0..50 {

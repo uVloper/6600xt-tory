@@ -298,6 +298,8 @@ fn wait(p: &Pending, frame: u64) {
     if left.is_zero() {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    let _probe = crate::timeline::probe::span("pso_wait");
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());

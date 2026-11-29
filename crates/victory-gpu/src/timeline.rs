@@ -25,6 +25,10 @@ mod hooks;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod record;
 #[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod probe;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use probe::title_image as probe_title_image;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod report;
 
 #[cfg(all(windows, feature = "diagnostics"))]

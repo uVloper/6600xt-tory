@@ -149,6 +149,8 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     let _called = crate::timeline::span("the title's frame wait");
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let _probe = crate::timeline::probe::span("frame_pacing");
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT

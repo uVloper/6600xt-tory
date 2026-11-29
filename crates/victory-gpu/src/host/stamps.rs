@@ -36,7 +36,7 @@ pub(crate) fn timeline_ready() {
     let Some(host) = host() else {
         return;
     };
-    STAMPS.get_or_init(|| match host.make_stamps() {
+    STAMPS.get_or_init(|| match host.make_stamps(MOST) {
         Ok(stamps) => Some(stamps),
         Err(e) => {
             tracing::warn!(error = %e, "the timeline is without the card's times");
@@ -109,26 +109,26 @@ fn times(taken: usize) -> Vec<(u64, u64)> {
 }
 
 impl Host {
-    fn make_stamps(&self) -> windows::core::Result<Stamps> {
-        let Some((buffer, back)) = self.shared_buffer(16 * MOST as u64) else {
+    fn make_stamps(&self, slots: usize) -> windows::core::Result<Stamps> {
+        let Some((buffer, back)) = self.shared_buffer(16 * slots as u64) else {
             return Err(windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY));
         };
         // SAFETY: plain object creation; a fresh mapping of that size.
         unsafe {
-            std::ptr::write_bytes(back, 0, 16 * MOST);
+            std::ptr::write_bytes(back, 0, 16 * slots);
             let mut heap: Option<ID3D12QueryHeap> = None;
             self.device.CreateQueryHeap(
                 &D3D12_QUERY_HEAP_DESC {
                     Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                    Count: 2 * MOST as u32,
+                    Count: 2 * slots as u32,
                     NodeMask: 0,
                 },
                 &mut heap,
             )?;
             let heap = heap.ok_or_else(windows::core::Error::empty)?;
             let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let mut lists = Vec::with_capacity(2 * MOST);
-            for at in 0..2 * MOST as u32 {
+            let mut lists = Vec::with_capacity(2 * slots);
+            for at in 0..2 * slots as u32 {
                 let list: ID3D12GraphicsCommandList =
                     self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, at);
@@ -146,6 +146,69 @@ impl Host {
             })
         }
     }
+}
+
+/// Continuous frame probe. Closed timestamp lists are reused only after
+/// their submission's fence has completed, without adding a CPU wait.
+pub(super) fn probe_lists(host: &Host, fence: u64) -> Option<(ID3D12CommandList, ID3D12CommandList)> {
+    use std::collections::VecDeque;
+    use crate::timeline::probe;
+    if !probe::enabled() {
+        return None;
+    }
+    const SLOTS: usize = 128;
+    struct Ring {
+        stamps: Stamps,
+        frequency: u64,
+        qpc_frequency: u64,
+        next: usize,
+        pending: VecDeque<(u64, usize, u64)>,
+    }
+    static RING: OnceLock<Mutex<Option<Ring>>> = OnceLock::new();
+    let mut ring = RING.get_or_init(|| Mutex::new((|| {
+        let stamps = match host.make_stamps(SLOTS) {
+            Ok(stamps) => stamps,
+            Err(error) => {
+                tracing::warn!(%error, "unable to create frame probe timestamps");
+                return None;
+            }
+        };
+        // SAFETY: query a live queue and QPC frequency.
+        let (frequency, qpc_frequency) = unsafe {
+            let frequency = host.queue.GetTimestampFrequency().ok().filter(|f| *f > 0)?;
+            let mut qpc_frequency = 0;
+            windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut qpc_frequency);
+            (frequency, u64::try_from(qpc_frequency).ok().filter(|f| *f > 0)?)
+        };
+        Some(Ring { stamps, frequency, qpc_frequency, next: 0, pending: VecDeque::new() })
+    })())).lock().unwrap_or_else(|e| e.into_inner());
+    let ring = ring.as_mut()?;
+    // SAFETY: the host's live fence. Device removal is never completion.
+    let complete = unsafe { host.fence.GetCompletedValue() };
+    if complete == u64::MAX {
+        return None;
+    }
+    let (card, pc) = ring.stamps.calibrated;
+    let convert = |at: u64| {
+        let offset = i128::from(at) - i128::from(card);
+        (i128::from(pc) + offset * i128::from(ring.qpc_frequency) / i128::from(ring.frequency)).max(0) as u64
+    };
+    while ring.pending.front().is_some_and(|&(f, _, _)| f <= complete) {
+        let (_, slot, frame) = ring.pending.pop_front()?;
+        let back = ring.stamps.back as *const u64;
+        // SAFETY: both slots are in the mapping and the fence has passed.
+        let (a, b) = unsafe { (back.add(slot).read_volatile(), back.add(SLOTS + slot).read_volatile()) };
+        if a > 0 && b >= a {
+            probe::gpu(frame, convert(a), convert(b));
+        }
+    }
+    if ring.pending.len() == SLOTS {
+        return None;
+    }
+    let at = ring.next;
+    ring.next = (at + 1) % SLOTS;
+    ring.pending.push_back((fence, at, probe::current()));
+    Some((ring.stamps.lists[at].clone(), ring.stamps.lists[SLOTS + at].clone()))
 }
 
 #[cfg(test)]
