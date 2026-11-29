@@ -72,6 +72,9 @@ def main(run):
     with (run / "frame-probe.csv").open(encoding="utf-8") as stream:
         frequency = int(stream.readline().split(",")[1])
         entries = list(csv.DictReader(stream))
+    # The controlled timeout can stop the writer during its last CSV row.
+    if entries and None in entries[-1].values():
+        entries.pop()
     for event in entries:
         for key in ("frame", "thread", "start_ticks", "end_ticks", "bytes"):
             event[key] = int(event[key])
