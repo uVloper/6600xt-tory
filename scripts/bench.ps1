@@ -16,7 +16,7 @@ $run = "$Build-$(Get-Date -Format 'yyyyMMdd-HHmmss-fff')-$([Guid]::NewGuid().ToS
 $runDir = Join-Path $OutputDir $run
 $cachePath = Join-Path (Join-Path $env:LOCALAPPDATA 'VIctory') "bench-$run"
 $results = Join-Path $OutputDir 'results.tsv'
-$header = "build`tto_3d_s`t3d_s`tpeak_commit_mib`tpeak_commit_pct`tpeak_private_mib`tmedian_fps`tpages_input_avg_s`tavg_dropped_per_frame`treason`tinitial_commit_mib`tinitial_free_ram_mib`tcommit_growth_mib`tlog_errors`trun"
+$header = "build`tto_3d_s`t3d_s`tpeak_commit_mib`tpeak_commit_pct`tpeak_private_mib`tmedian_fps`tpages_input_avg_s`tavg_dropped_per_frame`treason`tinitial_commit_mib`tinitial_free_ram_mib`tcommit_growth_mib`tlog_errors`trun`tcommit_30s_mib`tcommit_50s_mib`tcommit_60s_mib`tcommit_3d_plus20s_mib`tload_slope_30_to_60_mib_s"
 $mutex = [Threading.Mutex]::new($false, 'Local\VictoryRx6600Regression')
 $owns = $false
 $process = $null
@@ -28,6 +28,8 @@ $environmentChanged = $false
 $fps = [Collections.Generic.List[double]]::new()
 $paging = [Collections.Generic.List[double]]::new()
 $dropped = [Collections.Generic.List[double]]::new()
+$commitTimes = [Collections.Generic.List[double]]::new()
+$commitMiB = [Collections.Generic.List[double]]::new()
 $framePattern = [regex]'(?<stamp>\d{4}-\d\d-\d\dT[\d:.]+Z).*?(?<fps>\d+(?:\.\d+)?) fps, [\d.]+ ms/frame \((?<cpu>[\d.]+) preparing: .*?; (?<gpu>[\d.]+) on the GPU; .*?\), (?<draws>\d+) draws/frame, dropped (?<drop>\d+) without a host pipeline'
 $errorPattern = [regex]'(?i)\bERROR\b|0x8007000e|out of memory|memory allocation of [0-9]+ bytes failed|device (removed|hung)|panicked|fatal error|disk full|0x80070070|not enough space on (the )?disk'
 $oomPattern = [regex]'(?i)0x8007000e|out of memory|memory allocation of [0-9]+ bytes failed'
@@ -108,6 +110,18 @@ public static class VictoryBenchMemory
 }
 '@
 
+function Get-CommitAt([double]$Seconds) {
+    $i = $commitTimes.BinarySearch($Seconds)
+    if ($i -ge 0) { return $commitMiB[$i] }
+    $after = -bnot $i
+    if ($after -lt 1 -or $after -ge $commitTimes.Count) { return }
+    $before = $after - 1
+    $span = $commitTimes[$after] - $commitTimes[$before]
+    if ($span -gt 5) { return }
+    $fraction = ($Seconds - $commitTimes[$before]) / $span
+    return $commitMiB[$before] + ($commitMiB[$after] - $commitMiB[$before]) * $fraction
+}
+
 function Save-Result([string]$Line) {
     if (!(Test-Path -LiteralPath $results)) { Set-Content -LiteralPath $results -Value $header -Encoding UTF8 }
     Add-Content -LiteralPath $results -Value $Line -Encoding UTF8
@@ -153,11 +167,13 @@ try {
     $initialCommit = $launchMemory[0] / 1MB
     $initialFreeRam = $launchMemory[2] / 1MB
     $telemetry.WriteLine(('0.000,{0},{1},0,0,{2},{3},,' -f $launchMemory[0],$launchMemory[1],$launchMemory[2],([int]($launchMemory[2] -lt 768MB))))
-    if ($initialCommit -gt ($StandardCommitMiB + 1000)) {
-        Save-Result ("{0}`t`t`t`t`t`t`t`t`tdescartado_initial_commit`t{1:F2}`t{2:F2}`t`t0`t{3}" -f $Build,$initialCommit,$initialFreeRam,$run)
+    if ([math]::Abs($initialCommit - $StandardCommitMiB) -gt 300) {
+        Save-Result (("{0}`t`t`t`t`t`t`t`t`tdescartado_initial_commit`t{1:F2}`t{2:F2}`t`t0`t{3}" -f $Build,$initialCommit,$initialFreeRam,$run) + ("`t" * 5))
         $recorded = $true
         exit 2
     }
+    $commitTimes.Add(0.0)
+    $commitMiB.Add($initialCommit)
     $peak = $initialCommit
     $peakPercent = 100 * $launchMemory[0] / $launchMemory[1]
     $launched = [DateTimeOffset]::UtcNow
@@ -178,6 +194,8 @@ try {
                 $workingBytes = $process.WorkingSet64
                 $privatePeak = [math]::Max($privatePeak, $privateBytes / 1MB)
             } catch [InvalidOperationException] { if (!$process.HasExited) { throw } }
+            $commitTimes.Add($elapsed)
+            $commitMiB.Add($memory[0] / 1MB)
             $peak = [math]::Max($peak, $memory[0] / 1MB)
             $peakPercent = [math]::Max($peakPercent, 100 * $memory[0] / $memory[1])
         }
@@ -252,13 +270,18 @@ try {
         elseif ($deviceLost) { $reason += '_gpu_device' }
     }
     $growth = $peak - $initialCommit
-    Save-Result ("{0}`t{1:F2}`t{2:F2}`t{3:F2}`t{4:F3}`t{5:F2}`t{6:F2}`t{7:F2}`t{8:F2}`t{9}`t{10:F2}`t{11:F2}`t{12:F2}`t{13}`t{14}" -f $Build,$first3D,$seconds3d,$peak,$peakPercent,$privatePeak,$median,$avgPages,$avgDropped,$reason,$initialCommit,$initialFreeRam,$growth,$logErrorCount,$run)
+    $commit30 = Get-CommitAt 30
+    $commit50 = Get-CommitAt 50
+    $commit60 = Get-CommitAt 60
+    $commit3D20 = if ($null -ne $first3D) { Get-CommitAt ($first3D + 20) }
+    $loadingSlope = if ($null -ne $commit30 -and $null -ne $commit60) { ($commit60 - $commit30) / 30 }
+    Save-Result ("{0}`t{1:F2}`t{2:F2}`t{3:F2}`t{4:F3}`t{5:F2}`t{6:F2}`t{7:F2}`t{8:F2}`t{9}`t{10:F2}`t{11:F2}`t{12:F2}`t{13}`t{14}`t{15:F2}`t{16:F2}`t{17:F2}`t{18:F2}`t{19:F2}" -f $Build,$first3D,$seconds3d,$peak,$peakPercent,$privatePeak,$median,$avgPages,$avgDropped,$reason,$initialCommit,$initialFreeRam,$growth,$logErrorCount,$run,$commit30,$commit50,$commit60,$commit3D20,$loadingSlope)
     $recorded = $true
 } catch {
     if ($owns -and (Test-Path -LiteralPath $OutputDir)) {
         $stopPath = Join-Path $OutputDir 'STOP.txt'
         if (!(Test-Path -LiteralPath $stopPath)) { "$($_.Exception.Message) See $runDir." | Set-Content -LiteralPath $stopPath }
-        if (!$recorded) { Save-Result ($Build + ("`t" * 9) + 'stop_benchmark_error' + ("`t" * 5) + $run) }
+        if (!$recorded) { Save-Result ($Build + ("`t" * 9) + 'stop_benchmark_error' + ("`t" * 5) + $run + ("`t" * 5)) }
     }
     throw
 } finally {
