@@ -181,8 +181,13 @@ try {
     do {
         $launchMemory = [VictoryBenchMemory]::Read()
         if ($launchMemory[0] -le (20500 * 1MB)) {
-            if ($cacheCopied) { break }
-            & "$env:WINDIR\System32\robocopy.exe" $seed $cachePath /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP > (Join-Path $runDir 'cache-copy.log')
+            if ($cacheCopied) {
+                $m = Get-CimInstance Win32_PerfRawData_PerfOS_Memory
+                Save-Processes (Join-Path $runDir 'processes.csv')
+                $launchMemory = [VictoryBenchMemory]::Read()
+                if ($launchMemory[0] -le (20500 * 1MB)) { break }
+            } else {
+                & "$env:WINDIR\System32\robocopy.exe" $seed $cachePath /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP > (Join-Path $runDir 'cache-copy.log')
                 if ($LASTEXITCODE -ge 8) { throw "Cache copy failed ($LASTEXITCODE)." }
                 $cacheCopied = $true
                 continue
