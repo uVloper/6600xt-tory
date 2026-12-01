@@ -952,13 +952,16 @@ fn log_memory() {
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
          memory that is in more than one window, and is copied once for each); host lists never \
          reset since they were made: {}; host lists let go since the start: {} not run, {} with \
-         the idle pool full, {} trimmed after a failed allocation",
+         the idle pool full, {} trimmed after a failed allocation; allocators taken anew: {} of lists, {} of \
+         preludes (VICTORY_ALLOCATOR_TRIM)",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
         lists[3],
         crate::list::LISTS_LET_GO[0].load(Relaxed),
         crate::list::LISTS_LET_GO[1].load(Relaxed),
         crate::list::LISTS_LET_GO[2].load(Relaxed),
+        crate::host::ALLOCATOR_TRIMS[0].load(Relaxed),
+        crate::host::ALLOCATOR_TRIMS[1].load(Relaxed),
     );
 }
 
