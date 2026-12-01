@@ -2881,7 +2881,12 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let gone: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
+        // Still under LOOSE's write lock: no ask is answered in between.
+        if sticky_windows() && !gone.is_empty() {
+            STICKY.write().unwrap_or_else(|e| e.into_inner()).retain(|_, key| map.contains_key(key));
+        }
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -5290,6 +5295,37 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// `VICTORY_STICKY_WINDOWS=1`, fine grids only: a sized ask (`find`, a
+/// descriptor slot's view) takes a window that is there already and holds
+/// its whole range, and keeps taking that same window for as long as it
+/// lives. Without it every distinct range names its own window, and on a
+/// 1 MiB grid the windows held 4,047 MB over 2,292 MB of title memory.
+///
+/// Why the choice must stick: a slot shows the window its view found when
+/// it was made, and `descriptor::host::buffer_copy` looks the window up
+/// again by the same ask to bring it up to date. With [`holder`] alone the
+/// answer would change once a longer window appears, and the slot's copy
+/// would go stale. Here an ask is answered from [`STICKY`] while its window
+/// stands. A window only goes ([`let_go_idle`]) when no slot and no list
+/// holds its buffer, so no slot can be left showing a window whose entry
+/// was dropped; entries are dropped with their window, under `LOOSE`'s
+/// write lock.
+///
+/// Memory coherence is as before: every window is a copy of title memory
+/// brought up to date by the list that binds it; only fewer copies of the
+/// same bytes are made.
+fn sticky_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STICKY_WINDOWS").is_some_and(|v| v == "1"))
+}
+
+/// Sized ask `(address, end)` -> the window key that answered it. Every
+/// value covers its ask, so a value whose window is gone and was made
+/// anew under the same key is still a right answer. Lock order: `LOOSE`
+/// first, then this.
+static STICKY: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<(u64, u64), (u64, u64)>>> =
+    std::sync::LazyLock::new(Default::default);
+
 // Experimental: reuse existing fine-grid/tail windows under a shared lock.
 fn shared_window_lookup() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5316,8 +5352,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    // A sized `find` on a fine grid, answered by a window that holds it.
+    let sticky = sticky_windows() && fine() && !unsized_ask && !any;
     let select = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
-        if unsized_ask && tails() {
+        if sticky {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            holder(there, address, end).unwrap_or(named)
+        } else if unsized_ask && tails() {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
             longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
         } else if any && fine() && !unsized_ask {
@@ -5330,7 +5371,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // Keep note() and clone() under the lock, as required by let_go_idle.
     // On a miss, recompute the selection under the exclusive lock.
     let simple = !(unsized_ask && tails()) && !(any && fine() && !unsized_ask);
-    if simple || shared_window_lookup() {
+    if sticky {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let chosen = STICKY.read().unwrap_or_else(|e| e.into_inner()).get(&(address, end)).copied();
+        if let Some(shadow) = chosen.and_then(|key| map.get(&key)) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+    } else if simple || shared_window_lookup() {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         let key = if simple { named } else { select(&map) };
         if let Some(shadow) = map.get(&key) {
@@ -5339,7 +5387,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = select(&map);
+    // Under the write lock: another thread may have answered this ask.
+    let chosen = if sticky {
+        STICKY.read().unwrap_or_else(|e| e.into_inner()).get(&(address, end)).copied().filter(|key| map.contains_key(key))
+    } else {
+        None
+    };
+    let (start, len) = chosen.unwrap_or_else(|| select(&map));
+    if sticky {
+        // Every window inserted below has this key too.
+        STICKY.write().unwrap_or_else(|e| e.into_inner()).insert((address, end), (start, len));
+    }
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());
