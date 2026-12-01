@@ -1,99 +1,57 @@
-## Diagnóstico prioritário — 01/12/2026
+## Resultado — Snapshot On-demand (f5dfbf3)
 
-### Hardware validado
+O novo sistema de snapshots com MEM_RESERVE e MEM_COMMIT em blocos de 64 KiB foi executado.
 
-AMD RX 6600 XT, RDNA2, 8 GB de VRAM e 16 GB de RAM.
+Resultados:
+- Pico de memória privada: 18,74 GiB.
+- Margem mínima de commit: 484,38 MiB.
+- Duração: 125,36 segundos.
+- 179.495 granules comprometidos, total acumulado de 11.218 MB.
+- Zero commits recusados e zero esperas por memória dos snapshots nas amostras.
+- Nenhuma repetição da falha fatal em Shadow::writing.
+- 569 command lists criadas até a última amostra.
+- 77 command lists liberadas em quatro trims de emergência registrados.
 
-### Zero-copy: compatibilidade comprovada
-
-O inplace-probe confirmou:
-
-- ID3D12Device3 e ID3D12Device13 disponíveis.
-- OpenExistingHeapFromAddress: OK.
-- OpenExistingHeapFromAddress1: OK.
-- OpenExistingHeapFromFileMapping com SEC_COMMIT: OK.
-- SEC_RESERVE: recusado, 0x80070057.
-- Leitura e escrita direta pela GPU: OK.
-- CPU consegue observar os dados escritos pela GPU.
-- Write-watch não detectou nenhuma das 16 páginas escritas pela GPU no teste de cópia.
-- Alinhamento: 65536 bytes.
-
-Microbenchmark de 64 MB:
-
-| Operação | Tempo |
-|---|---:|
-| Abertura de memória privada | 27,1 ms |
-| Abertura de seção comprometida | 9,1 ms |
-| Transferência GPU in-place | 10,2–10,3 ms |
-| Transferência convencional | 10,3 ms |
-
-A compatibilidade foi comprovada, mas o ganho de FPS durante o gameplay ainda não foi validado.
-
-### Crash confirmado em Shadow::writing
+Novo crash:
 
 ```text
-memory allocation of 5948844 bytes failed
-Exit code: 0xC0000409
-
-Shadow::writing — shadow.rs:3148
-Host::submit — host.rs:5773
-Host::send_late — host.rs:5297
-Host::execute_parts — host.rs:5291
-queue::behind — behind.rs:565
-Lane::step — behind.rs:368
+Exit code: 0x887A0005
+D3D12 ran out of memory when recording a host command list.
+0x8007000E
 ```
 
-Resultados confirmados nos arquivos stderr.log, memory.csv e result.json:
+Foram registrados 4.656 avisos de falha de alocação de upload buffers e 1.528 de shared buffers.
 
-- Duração: 136,83 segundos.
-- Pico de memória privada: 18,00 GiB.
-- Margem mínima de commit: 5,43 MiB.
-- 292,2 MB comparados por frame em 467 intervalos.
-- 229,2 MB de snapshots por frame.
-- 254,5 MB em cópias de pelo menos 1 MiB.
+O contador de tentativas de recuperação chegou a 6.191. Entre as 71 mensagens de retry efetivamente registradas, 25 indicaram recuperação e 46 falha.
 
-O backtrace identifica a alocação fatal, mas não comprova que Shadow::writing seja responsável por todo o crescimento de memória.
+Houve falhas em alocações de apenas 256 KiB.
 
-### Prioridades obrigatórias para a próxima IA
+Última amostra de memória:
+- 5.119 MB em cópias host da memória do título.
+- 4.284 MB em janelas auxiliares sobre 3.524 MB de memória do título.
+- 760 MB de sobreposição.
+- 4.264 MB de janelas referenciadas por descritores.
+- 2.324 MB de janelas solicitadas sem comprimento.
+- 2.821 MB em texturas host.
+- 239,4 MB de snapshots por frame na última amostra desse diagnóstico.
 
-1. Corrigir a alocação fatal em Shadow::writing com alocações falíveis, reutilização e recuperação segura de memória.
+Última amostra de desempenho:
+- 0,6 FPS.
+- Frametime de 1.753,7 ms.
+- Preparação de 640,3 ms.
+- Readback de 276 ms.
+- GPU: 60,3 ms.
+- 608 draw calls descartadas por ausência de pipelines host.
 
-2. Investigar uma arquitetura de page pool compatível com zero-copy. O driver aceita SEC_COMMIT, mas recusa SEC_RESERVE. Considerar seções comprometidas segmentadas sob demanda, evitando comprometer todo o pool indiscriminadamente.
+Prioridades:
+1. Investigar a origem das milhares de alocações D3D12 malsucedidas.
+2. Implementar controle de admissão e recuperação antes da saturação de memória, sem recriação excessiva de recursos.
+3. Investigar a arquitetura de page pool segmentado compatível com zero-copy.
+4. Reduzir as janelas auxiliares presas aos descritores.
+5. Preservar a nova arquitetura de snapshots enquanto sua eficiência é validada por A/B.
+6. Investigar o custo de preparação, readback e os pipelines ausentes.
+7. Não continuar submissões inválidas após falhas de alocação de recursos essenciais.
 
-3. Garantir coerência CPU/GPU sem depender do write-watch para detectar escritas da GPU.
+O novo sistema de snapshots não apresentou a falha anterior, mas o OOM geral permanece. A economia estrutural de memória ainda não foi comprovada.
 
-4. Corrigir o tempo de vida dos heaps in-place, sincronização por fences e operações VirtualFree. Nunca liberar páginas enquanto a GPU estiver utilizando seus recursos.
-
-5. Eliminar estruturalmente snapshots e cópias redundantes.
-
-6. Reduzir o overhead de preparação de comandos, inspeção de descriptor heaps e readbacks bloqueantes.
-
-7. Investigar VICTORY_CARD_BUFFERS_MIN_MB e melhorar a política de admissão de buffers na VRAM.
-
-8. Preservar a correção de reutilização das command lists.
-
-9. Investigar DEVICE_RESET e pipelines host ausentes.
-
-### Restrições
-
-- Não modificar configurações do Windows.
-- Não aumentar o pagefile.
-- Não reduzir resolução ou qualidade gráfica.
-- Não utilizar frame generation para mascarar desempenho.
-- Não ignorar snapshots necessários à coerência.
-- Não declarar melhorias sem benchmarks.
-- Priorizar mudanças arquiteturais no código-fonte do VIctory.
-
-### Próximo teste
-
-```powershell
-.\scripts\play-max-perf-exp.ps1 -Exe $exe -Profile inplace1
-```
-
-O perfil é experimental. O probe comprovou compatibilidade do hardware, mas não garante estabilidade do compartilhamento durante o gameplay.
-
-### Objetivo final
-
-Melhorar significativamente o FPS real, reduzir o consumo de memória e eliminar crashes, desenvolvendo uma arquitetura mais eficiente para o VIctory.
-
-Consultar também docs/memory-audit.md e docs/memory-windows.md.
+Não modificar Windows, pagefile, hardware ou qualidade gráfica.
