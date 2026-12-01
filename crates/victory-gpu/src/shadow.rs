@@ -59,9 +59,10 @@ pub(crate) struct Shadow {
     flights: Mutex<Flights>,
     /// The copy's bytes before the submission ran, for the ranges its
     /// shaders write (`pending`), each at its offset in the copy: what the
-    /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
-    /// are set (and read).
-    before: Mutex<Option<Vec<u8>>>,
+    /// GPU wrote differs. Room for the whole copy is reserved; only those
+    /// ranges are committed ([`Snapshot`]) and only their bytes are set (and
+    /// read).
+    before: Mutex<Option<Snapshot>>,
     /// Held shared while pieces of the copy are landed (`crate::land`), each
     /// its own bytes of it on several threads, and alone while title bytes
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
@@ -1257,37 +1258,189 @@ mod relay_tests {
 }
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static POOL: Mutex<Vec<Snapshot>> = Mutex::new(Vec::new());
 
-/// An empty buffer with room for `n` bytes, from the pool if it has one
-/// of about that size: a small copy's snapshot took the 174 MB buffer kept
-/// for the big heap's, which then got another, until eight of them were
-/// reserved (1.4 GB in run 24).
-fn pooled(n: usize) -> Vec<u8> {
+/// A copy's snapshot: room for the whole copy reserved in the address
+/// space, and memory committed only in the 64 KiB granules of the ranges
+/// shaders are declared to write ([`Snapshot::commit`]).
+///
+/// It was a `Vec` with room for the whole copy: the system's commit was
+/// charged for all of it, for a range of a few kilobytes too (the copies of
+/// the 174 MB heap and of every title buffer a shader writes), and a commit
+/// that could not be had aborted the process inside `Shadow::writing`
+/// ("memory allocation of 5948844 bytes failed", 0xC0000409, with 5 MiB of
+/// commit left).
+///
+/// Every reader and writer of a snapshot touches only offsets of ranges
+/// declared and not yet done with, which were committed when declared
+/// (`Shadow::writing`, under the copy's `pending` lock). A granule once
+/// committed stays committed for the snapshot's life (also in the pool).
+pub(crate) struct Snapshot {
+    base: *mut u8,
+    reserved: usize,
+    /// A bit per granule.
+    committed: Vec<u64>,
+    committed_bytes: usize,
+}
+
+// SAFETY: the memory is our own and is reached only under the copy's
+// `before` lock or through offsets of declared ranges (see above).
+unsafe impl Send for Snapshot {}
+// SAFETY: as above.
+unsafe impl Sync for Snapshot {}
+
+/// The unit snapshots are committed in.
+const GRANULE: usize = 64 << 10;
+
+/// Since the start: snapshot granules committed and their bytes, commits
+/// refused, and snapshots that waited for memory.
+pub(crate) static SNAPSHOT_COMMITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+impl Snapshot {
+    /// Room for `n` bytes, reserved, nothing committed. `None`: no address
+    /// space (not expected).
+    fn reserve(n: usize) -> Option<Snapshot> {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+        let reserved = n.max(1).next_multiple_of(GRANULE);
+        // SAFETY: a reservation of our own; nothing is read or written yet.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), reserved, MEM_RESERVE, PAGE_NOACCESS) }.cast::<u8>();
+        let mut snapshot = (!base.is_null()).then(|| Snapshot {
+            base,
+            reserved,
+            committed: vec![0; (reserved / GRANULE).div_ceil(64)],
+            committed_bytes: 0,
+        })?;
+        // `VICTORY_SNAPSHOT_COMMIT_ALL=1`: the whole room committed at once,
+        // as the `Vec` it was (for an A/B of commit and time).
+        static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ALL.get_or_init(|| std::env::var_os("VICTORY_SNAPSHOT_COMMIT_ALL").is_some_and(|v| v == "1"))
+            && !snapshot.commit(0, reserved)
+        {
+            return None;
+        }
+        Some(snapshot)
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const u8 {
+        self.base
+    }
+
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.base
+    }
+
+    /// The bytes reserved.
+    fn capacity(&self) -> usize {
+        self.reserved
+    }
+
+    /// The bytes committed.
+    fn committed(&self) -> usize {
+        self.committed_bytes
+    }
+
+    /// Commits the granules of offsets `[from, to)`. `false`: the system
+    /// has no commit left for them now.
+    fn commit(&mut self, from: usize, to: usize) -> bool {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        let to = to.min(self.reserved);
+        if from >= to {
+            return true;
+        }
+        let (first, last) = (from / GRANULE, to.div_ceil(GRANULE));
+        let mut g = first;
+        while g < last {
+            if self.committed[g / 64] & (1 << (g % 64)) != 0 {
+                g += 1;
+                continue;
+            }
+            // A run of granules not committed yet, in one call.
+            let mut end = g + 1;
+            while end < last && self.committed[end / 64] & (1 << (end % 64)) == 0 {
+                end += 1;
+            }
+            let bytes = (end - g) * GRANULE;
+            // SAFETY: inside our own reservation.
+            let at = unsafe { VirtualAlloc(self.base.add(g * GRANULE).cast(), bytes, MEM_COMMIT, PAGE_READWRITE) };
+            if at.is_null() {
+                SNAPSHOT_COMMITS[2].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            for i in g..end {
+                self.committed[i / 64] |= 1 << (i % 64);
+            }
+            self.committed_bytes += bytes;
+            SNAPSHOT_COMMITS[0].fetch_add((end - g) as u64, Ordering::Relaxed);
+            SNAPSHOT_COMMITS[1].fetch_add(bytes as u64, Ordering::Relaxed);
+            g = end;
+        }
+        true
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: our own reservation, which nothing reads any more.
+        unsafe { VirtualFree(self.base.cast(), 0, MEM_RELEASE) };
+    }
+}
+
+/// Room for a snapshot of `n` bytes, from the pool if it has one of about
+/// that size (its committed granules come with it): a small copy's snapshot
+/// took the 174 MB buffer kept for the big heap's, which then got another,
+/// until eight of them were reserved (1.4 GB in run 24).
+fn pooled(n: usize) -> Option<Snapshot> {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let most = n.saturating_mul(4).max(1 << 20);
     let fit = if ordered_snapshots() {
         let at = pool.partition_point(|v| v.capacity() >= n);
         at.checked_sub(1).filter(|&i| pool[i].capacity() <= most)
-    } else { pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i) };
-    let mut v = match fit {
-        Some(i) if ordered_snapshots() => pool.remove(i),
-        Some(i) => pool.swap_remove(i),
-        None => {
-            // No shared state is needed to allocate a fresh snapshot.
-            if adaptive_snapshots() {
-                drop(pool);
-            }
-            Vec::with_capacity(n)
-        }
+    } else {
+        pool.iter()
+            .enumerate()
+            .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
+            .min_by_key(|(_, v)| v.capacity())
+            .map(|(i, _)| i)
     };
-    v.clear();
-    v
+    match fit {
+        Some(i) if ordered_snapshots() => Some(pool.remove(i)),
+        Some(i) => Some(pool.swap_remove(i)),
+        None => {
+            drop(pool);
+            Snapshot::reserve(n)
+        }
+    }
+}
+
+/// Commit could not be had for a snapshot: what can be given back without
+/// waiting for anything is, the sweep is asked to trim the rest at once,
+/// and the caller waits a moment for submissions in flight to finish and
+/// give theirs back. After about two seconds of that the process ends, as
+/// it did at once before, with a line that says why.
+fn snapshot_memory_short(tries: &mut u32, bytes: usize) {
+    if *tries == 0 {
+        SNAPSHOT_COMMITS[3].fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(bytes, "no commit for a snapshot: giving back idle memory and waiting");
+    }
+    *tries += 1;
+    release_idle_snapshots();
+    crate::pool::trim_idle();
+    crate::residency::request_reclaim();
+    if *tries > 400 {
+        tracing::error!(bytes, "no commit for a snapshot after waiting two seconds");
+        std::process::abort();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+}
+
+/// The pool's snapshots given back to the system, whatever the switches.
+fn release_idle_snapshots() {
+    let gone = {
+        let Ok(mut pool) = POOL.try_lock() else { return };
+        std::mem::take(&mut *pool)
+    };
+    drop(gone);
 }
 
 /// How many snapshot buffers are kept (`VICTORY_SNAPSHOT_POOL`; `8`: as
@@ -1326,16 +1479,16 @@ pub(crate) fn trim_idle_snapshots() {
         std::mem::take(&mut *pool)
     };
     if !gone.is_empty() {
-        let bytes: usize = gone.iter().map(|v| v.capacity()).sum();
+        let bytes: usize = gone.iter().map(Snapshot::committed).sum();
         drop(gone);
         tracing::info!(bytes, "idle CPU snapshot pool released");
     }
 }
 
-/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
-fn give_back(v: Vec<u8>) {
+/// Returns a snapshot to the pool: at most [`snapshots_kept`] kept, the
+/// largest, and of those the largest one and the next ones up to the budget
+/// in committed bytes.
+fn give_back(v: Snapshot) {
     const KEPT: usize = 512 << 20;
     let adaptive = adaptive_snapshots();
     // Sample before taking the pool lock, and do not retain a fresh idle
@@ -1357,7 +1510,7 @@ fn give_back(v: Vec<u8>) {
     }
     let (mut kept_n, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
+        total = total.saturating_add(v.committed());
         if (adaptive || kept_n > 0) && total > budget {
             break;
         }
@@ -2924,7 +3077,7 @@ pub(crate) fn memory() -> [u64; 6] {
     };
     let (kept, kept_bytes) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
+        (pool.len() as u64, pool.iter().map(|v| v.committed() as u64).sum::<u64>())
     };
     [
         LIVE[0].load(Ordering::Relaxed),
@@ -3102,7 +3255,30 @@ impl Shadow {
             return;
         }
         let range = (address, address + len);
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        // The snapshot's room for the range is committed first, under the
+        // `pending` lock, so that no copy-back can give the snapshot back in
+        // between. Without commit the locks are let go while memory is
+        // given back and submissions in flight finish.
+        let mut tries = 0;
+        let mut pending = loop {
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if self.card.is_some() || pending.contains(&range) {
+                break pending;
+            }
+            let (from, to) = self.inside(address, len);
+            let ready = {
+                let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                if before.is_none() {
+                    *before = pooled(self.len as usize);
+                }
+                before.as_mut().is_some_and(|snapshot| snapshot.commit(from, to))
+            };
+            if ready {
+                break pending;
+            }
+            drop(pending);
+            snapshot_memory_short(&mut tries, to - from);
+        };
         // With the copy-back on its own thread: counted for this submission
         // (once), whether or not an earlier one still holds the range.
         if relay() {
@@ -3145,7 +3321,10 @@ impl Shadow {
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = before.get_or_insert_with(|| pooled(total));
+        // Made and committed for the range above, under the lock still held.
+        let Some(snapshot) = before.as_mut() else {
+            return;
+        };
         if keeps() {
             // Piece by piece, and only the pieces not known current. A
             // piece the part holds whole is current from now on; of a
@@ -3190,8 +3369,9 @@ impl Shadow {
         }
         for (from, to) in parts {
             if from < to {
-                // SAFETY: the copy's mapping and the snapshot's allocation
-                // (`pooled`) both hold `total` bytes, and `to <= total`.
+                // SAFETY: the copy's mapping holds `total` bytes and the
+                // snapshot reserves them, `to <= total`, and `[from, to)`
+                // lies in the range committed above.
                 unsafe {
                     copy_wide(self.data.add(from), snapshot.as_mut_ptr().add(from), to - from);
                 }
@@ -4218,8 +4398,14 @@ impl Shadow {
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // SAFETY: the snapshot's allocation holds the copy's length.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
+            // (Declared written, so committed already; a commit is cheap to
+            // ask again and keeps a write out of reserved memory.)
+            if snapshot.commit(from, to) {
+                // SAFETY: inside the snapshot's room, committed just above.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
+            } else {
+                tracing::warn!(from, to, "no commit for a placed copy's reference: left as it was");
+            }
         }
         self.changed(from, to);
     }
@@ -4586,7 +4772,7 @@ impl Shadow {
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
         // with (`copy_back_done`), which comes after this.
-        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
+        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Snapshot::as_mut_ptr) else {
             return 0;
         };
         // SAFETY: inside the copy's mapping (checked above), which only the

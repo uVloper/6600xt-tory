@@ -31,6 +31,12 @@ pub(crate) fn allocation_error(error: &windows::core::Error) {
     }
 }
 
+/// Something could not get memory: the next sweep trims at once
+/// (`take_reclaim_request`), as after a failed D3D12 allocation.
+pub(crate) fn request_reclaim() {
+    RECLAIM_REQUESTED.store(true, Ordering::Release);
+}
+
 pub(crate) fn reclaim_requested() -> bool {
     RECLAIM_REQUESTED.load(Ordering::Acquire)
 }

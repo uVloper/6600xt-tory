@@ -814,7 +814,8 @@ fn log_memory() {
          asked for in each; staging buffers of unchanged textures that gave their memory back: {} \
          {:.0} MB, of them taken again {} (VICTORY_STAGING_RELEASE); copies of title buffers let go as \
          idle: {} {:.0} MB (VICTORY_BUFFER_SWEEP); windows over memory the title freed: {} {:.0} MB, \
-         slots made null for them {} (VICTORY_FREED_WINDOWS)",
+         slots made null for them {} (VICTORY_FREED_WINDOWS); snapshots: {} granules of 64 KiB committed \
+         ({:.0} MB), {} commits refused, {} waits for commit",
         windows[0],
         mb(windows[1]),
         stagings[0],
@@ -828,11 +829,15 @@ fn log_memory() {
         crate::shadow::FREED[0].load(Relaxed),
         mb(crate::shadow::FREED[1].load(Relaxed)),
         crate::shadow::FREED[2].load(Relaxed),
+        crate::shadow::SNAPSHOT_COMMITS[0].load(Relaxed),
+        mb(crate::shadow::SNAPSHOT_COMMITS[1].load(Relaxed)),
+        crate::shadow::SNAPSHOT_COMMITS[2].load(Relaxed),
+        crate::shadow::SNAPSHOT_COMMITS[3].load(Relaxed),
     );
     tracing::info!(
         "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \
          left to commit); host copies of title memory: {} alive {:.0} MB, of them {} windows \
-         outside buffers {:.0} MB; snapshot buffers kept: {} reserving {:.0} MB; staging of \
+         outside buffers {:.0} MB; snapshot buffers kept: {} committing {:.0} MB; staging of \
          textures: {} alive {:.0} MB, {} kept by their texture; host textures: {} alive {:.0} MB, \
          {} placed in title memory; made so far: {} upload buffers {:.0} MB, {} shared buffers \
          {:.0} MB, {} card buffers {:.0} MB",

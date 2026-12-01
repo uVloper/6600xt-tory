@@ -111,6 +111,7 @@ Cada mudança tem uma variável de ambiente para desligá-la. O perfil
 | 62d7e1a | 2. Cópias de buffers ociosas liberadas | `VICTORY_BUFFER_SWEEP=0` | `copies of title buffers let go as idle` |
 | 4d09980 | 3. Janelas de memória liberada pelo título; slots anulados | `VICTORY_FREED_WINDOWS=0` | `windows over memory the title freed` |
 | f332e9a | 4. Snapshots, cópias exatas e blocos de staging ∝ RAM | (sem variável) | `snapshot buffers kept`, `memory in blocks` |
+| (próximo) | Snapshots com commit sob demanda; sem abort imediato | `VICTORY_SNAPSHOT_COMMIT_ALL=1` (commit total, como antes) | `snapshots: N granules ... committed`, `commits refused`, `waits for commit` |
 | c074530 | 5. In-place: heaps liberados antes do VirtualFree do título | `VICTORY_INPLACE` (desligado por padrão) | `the title's VirtualFree failed`, linha do in-place |
 
 ### Sequência de teste sugerida (mesma cena, ~180 s cada)
