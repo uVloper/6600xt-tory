@@ -280,14 +280,25 @@ const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 #[cfg(windows)]
 const IDLE_CRITICAL: (usize, u64) = (192, 64 << 20);
 
+/// Host lists not kept idle since the start, by why: their submission did
+/// not run them, the idle pool was full or over its bytes at their return,
+/// and taken out of the pool by [`trim_idle_lists`]. For the memory line:
+/// every list counted here is made again by [`fresh_list`] when the title
+/// next needs one.
 #[cfg(windows)]
-fn idle_limit_for(_pressure: bool, critical: bool) -> (usize, u64) {
-    if critical { IDLE_CRITICAL } else { IDLE_MOST }
-}
+pub(crate) static LISTS_LET_GO: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// The pool's bound no longer follows `critical_commit`: in the grid1024
+/// runs the commit margin fell to 859 and 492 MiB, below its 1,536 MiB
+/// line, and lists made rose from 811 to 2,661 in the second. A list given
+/// up there is made again within a frame or two, so the bound did not lower
+/// the peak; it moved the cost to the driver (lists made, 0.68 MB each).
+/// Only an allocation that failed (`take_reclaim_request`) trims the pool,
+/// and only to [`IDLE_CRITICAL`], in [`trim_idle_lists`].
 #[cfg(windows)]
 fn idle_limit() -> (usize, u64) {
-    idle_limit_for(crate::residency::pressured(), crate::residency::critical_commit())
+    IDLE_MOST
 }
 
 /// Only lists already reset after completion enter IDLE. Release them
@@ -309,6 +320,7 @@ pub(crate) fn trim_idle_lists(emergency: bool) {
         drop(gone);
         count += 1;
     }
+    LISTS_LET_GO[2].fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
     if count != 0 {
         tracing::info!(count, most, emergency, "idle host command lists released");
     }
@@ -316,11 +328,11 @@ pub(crate) fn trim_idle_lists(emergency: bool) {
 
 #[cfg(all(test, windows))]
 #[test]
-fn idle_list_limits_shrink_under_commit_pressure() {
-    assert_eq!(idle_limit_for(false, false), IDLE_MOST);
-    assert_eq!(idle_limit_for(true, false), IDLE_MOST);
-    assert_eq!(idle_limit_for(false, true), IDLE_CRITICAL);
-    assert_eq!(idle_limit_for(true, true), IDLE_CRITICAL);
+fn idle_list_pool_is_not_bounded_by_commit_pressure() {
+    // Commit pressure does not bound the pool; a failed allocation trims
+    // it to a floor that still covers a frame's ~100 lists.
+    assert_eq!(idle_limit(), IDLE_MOST);
+    assert!(IDLE_CRITICAL.0 >= 128 && IDLE_CRITICAL.0 < IDLE_MOST.0);
 }
 
 /// Whether host lists that have run are used again (on by default;
@@ -363,7 +375,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         drop(_state);
         drop(_uploads);
         let (most, _) = idle_limit();
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= most {
+        if !ran.contains(&i) {
+            LISTS_LET_GO[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            continue;
+        }
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= most {
+            LISTS_LET_GO[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -375,6 +392,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if idle.0.len() < most && idle.1.saturating_add(bytes) <= budget {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
+        } else {
+            LISTS_LET_GO[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
