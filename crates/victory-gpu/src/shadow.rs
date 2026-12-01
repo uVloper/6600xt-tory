@@ -2860,6 +2860,7 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    let_go_idle_buffers();
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
@@ -4989,9 +4990,88 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// A title buffer's copy was asked for now: for [`let_go_idle_buffers`].
+/// (Read first: the line is shared by all recording threads.)
+fn touch(shadow: &Shadow) {
+    let now = crate::host::moment();
+    if shadow.used.load(Ordering::Relaxed) != now {
+        shadow.used.store(now, Ordering::Relaxed);
+    }
+}
+
+/// Whether copies of title buffers nothing asked for a while are let go
+/// (on by default; `VICTORY_BUFFER_SWEEP=0`: kept until the title releases
+/// the buffer, as before). A title buffer's copy is the whole buffer in the
+/// PC's memory, made at its first view, and stood until the title released
+/// the buffer (`unregister`), read or not: buffers of a level left long ago
+/// kept their copies for the run.
+fn buffer_sweep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUFFER_SWEEP").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: copies of title buffers let go as idle, and their bytes.
+pub(crate) static BUFFERS_LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Lets go of the copies of title buffers that, as windows are let go
+/// ([`let_go_idle`]): only the table holds (no list not yet reset, no pass,
+/// no submission), whose host buffer no descriptor slot holds, and that no
+/// one asked for in `IDLE_MS` and four frames. The entry stays: the next
+/// ask makes a copy anew and copies the buffer again from title memory.
+///
+/// Not let go: copies in the card's memory (their card side holds what
+/// shaders wrote and their room is kept, `card_for`), copies in place
+/// (no memory of ours), and copies a shader was ever declared to write
+/// (what it wrote outside its declared ranges is only in the copy).
+///
+/// Threads' answers ([`FOUND`]) hold only weak references and are told by
+/// [`buffers`]' count: one that upgrades meanwhile is not handed out.
+fn let_go_idle_buffers() {
+    const IDLE_FRAMES: u64 = 4;
+    if !buffer_sweep() {
+        return;
+    }
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram()).max(IDLE_BUFFER_MS);
+    let idle = |s: &Arc<Shadow>| {
+        s.place.is_none()
+            && s.card.is_none()
+            // A shader may have written it outside what it declared: such
+            // bytes are only in the copy.
+            && !s.written.load(Ordering::Relaxed)
+            && Arc::strong_count(s) == 1
+            && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+            && crate::host::references(&s.buffer) == 1
+    };
+    // Looked for under the shared lock first: most sweeps find none, and
+    // the exclusive one makes every thread ask the map again.
+    let any = buffers_read().values().any(|e| e.shadow.as_ref().is_some_and(idle));
+    if !any {
+        return;
+    }
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = buffers();
+        map.values_mut()
+            .filter(|e| e.shadow.as_ref().is_some_and(idle))
+            .filter_map(|e| e.shadow.take())
+            .collect()
+    };
+    let (n, bytes) = (gone.len() as u64, gone.iter().map(|s| s.len).sum::<u64>());
+    BUFFERS_LET_GO[0].fetch_add(n, Ordering::Relaxed);
+    BUFFERS_LET_GO[1].fetch_add(bytes, Ordering::Relaxed);
+    crate::host::trail(|| format!("sweep: {n} copies of title buffers let go ({} KiB), held by no list and no slot", bytes >> 10));
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+}
+
+/// The least time a title buffer's copy stands unasked before it goes: a
+/// copy is the whole buffer copied again, so longer than windows wait.
+const IDLE_BUFFER_MS: u64 = 10_000;
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
+        touch(&shadow);
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
@@ -5000,6 +5080,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
             Some((_, Entry { shadow: Some(shadow), .. })) => {
+                touch(shadow);
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);

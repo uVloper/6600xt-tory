@@ -812,7 +812,8 @@ fn log_memory() {
         "memory let go since the start: {} windows outside buffers {:.0} MB, {} staging buffers \
          {:.0} MB; of the windows alive, {:.0} MB lie between the lowest and highest address \
          asked for in each; staging buffers of unchanged textures that gave their memory back: {} \
-         {:.0} MB, of them taken again {} (VICTORY_STAGING_RELEASE)",
+         {:.0} MB, of them taken again {} (VICTORY_STAGING_RELEASE); copies of title buffers let go as \
+         idle: {} {:.0} MB (VICTORY_BUFFER_SWEEP)",
         windows[0],
         mb(windows[1]),
         stagings[0],
@@ -821,6 +822,8 @@ fn log_memory() {
         crate::texture::RELEASED[0].load(Relaxed),
         mb(crate::texture::RELEASED[1].load(Relaxed)),
         crate::texture::RELEASED[2].load(Relaxed),
+        crate::shadow::BUFFERS_LET_GO[0].load(Relaxed),
+        mb(crate::shadow::BUFFERS_LET_GO[1].load(Relaxed)),
     );
     tracing::info!(
         "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \
