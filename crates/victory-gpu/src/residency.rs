@@ -148,6 +148,28 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     (bake || !ABOVE_HARD.load(Ordering::Relaxed)) && has_growth_reserve(available, bake)
 }
 
+/// The PC's physical memory, in bytes (0 if the system does not say).
+pub(crate) fn physical_total() -> u64 {
+    static TOTAL: OnceLock<u64> = OnceLock::new();
+    *TOTAL.get_or_init(|| memory_status().map_or(0, |s| s.ullTotalPhys))
+}
+
+/// `1/divisor` of the PC's physical memory, at most `most` and at least
+/// `least`: for caches whose size was a constant chosen on 32 GB hosts.
+pub(crate) fn ram_share(divisor: u64, least: u64, most: u64) -> u64 {
+    match physical_total() {
+        0 => most,
+        total => (total / divisor).clamp(least, most),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ram_share_is_bounded() {
+    let share = ram_share(64, MIB, 512 * MIB);
+    assert!((MIB..=512 * MIB).contains(&share));
+}
+
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))

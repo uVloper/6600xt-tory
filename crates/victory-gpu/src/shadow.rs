@@ -1344,7 +1344,9 @@ fn give_back(v: Vec<u8>) {
         trim_idle_snapshots();
         return;
     }
-    let budget = if adaptive && crate::residency::pressured() { 128 << 20 } else { KEPT };
+    // 1/64 of the PC's memory (256 MiB on 16 GB), at most `KEPT`.
+    let share = crate::residency::ram_share(64, 64 << 20, KEPT as u64) as usize;
+    let budget = if adaptive && crate::residency::pressured() { share.min(128 << 20) } else { share };
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     if ordered_snapshots() {
         let at = pool.partition_point(|old| old.capacity() >= v.capacity());
@@ -1353,16 +1355,16 @@ fn give_back(v: Vec<u8>) {
         pool.push(v);
         pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     }
-    let (mut kept, mut total) = (0, 0usize);
+    let (mut kept_n, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
-        if (adaptive || kept > 0) && total > budget {
+        if (adaptive || kept_n > 0) && total > budget {
             break;
         }
-        kept += 1;
+        kept_n += 1;
     }
     // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
+    let gone = pool.split_off(kept_n);
     drop(pool);
     drop(gone);
 }
@@ -5697,7 +5699,10 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
         return Some(shadow.clone());
     }
-    if map.len() >= MANY {
+    // Bytes too: up to 256 copies of up to 64 MiB each had no bound but
+    // the count. 1/128 of the PC's memory (128 MiB on 16 GB).
+    let bytes: u64 = map.values().map(|(s, _)| s.len).sum();
+    if map.len() >= MANY || bytes + len > crate::residency::ram_share(128, 64 << 20, 1 << 30) {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
         map.retain(|_, (shadow, used)| {

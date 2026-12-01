@@ -56,12 +56,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, texture_limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
+        // Empty staging blocks are the PC's memory, not the card's: their
+        // count follows the card's room above, so at most 1/128 of the
+        // PC's memory of them (2 blocks of 64 MiB on 16 GB).
+        let by_ram = (crate::residency::ram_share(128, BLOCK, u64::MAX) / BLOCK) as usize;
         let staging_limit = if crate::residency::critical_commit() {
             0
         } else if pressure {
             1
         } else {
-            limit
+            limit.min(by_ram)
         };
         pool.reclaim(tick, staging_limit, true);
     }
