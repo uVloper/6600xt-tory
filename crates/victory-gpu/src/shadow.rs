@@ -1266,15 +1266,25 @@ static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 fn pooled(n: usize) -> Vec<u8> {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let most = n.saturating_mul(4).max(1 << 20);
-    let fit = pool
+    let fit = if ordered_snapshots() {
+        let at = pool.partition_point(|v| v.capacity() >= n);
+        at.checked_sub(1).filter(|&i| pool[i].capacity() <= most)
+    } else { pool
         .iter()
         .enumerate()
         .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
         .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
+        .map(|(i, _)| i) };
     let mut v = match fit {
+        Some(i) if ordered_snapshots() => pool.remove(i),
         Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
+        None => {
+            // No shared state is needed to allocate a fresh snapshot.
+            if adaptive_snapshots() {
+                drop(pool);
+            }
+            Vec::with_capacity(n)
+        }
     };
     v.clear();
     v
@@ -1294,18 +1304,59 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
+/// Opt-in: release idle CPU snapshots when the host runs short of memory.
+fn ordered_snapshots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ORDERED_SNAPSHOTS").is_some_and(|v| v == "1"))
+}
+
+fn adaptive_snapshots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ADAPTIVE_SNAPSHOTS").is_some_and(|v| v == "1"))
+}
+
+/// Only idle Vecs are in POOL; active snapshots have their own ownership.
+/// Never wait for this lock during allocation recovery.
+pub(crate) fn trim_idle_snapshots() {
+    if !adaptive_snapshots() {
+        return;
+    }
+    let gone = {
+        let Ok(mut pool) = POOL.try_lock() else { return };
+        std::mem::take(&mut *pool)
+    };
+    if !gone.is_empty() {
+        let bytes: usize = gone.iter().map(|v| v.capacity()).sum();
+        drop(gone);
+        tracing::info!(bytes, "idle CPU snapshot pool released");
+    }
+}
+
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
     const KEPT: usize = 512 << 20;
+    let adaptive = adaptive_snapshots();
+    // Sample before taking the pool lock, and do not retain a fresh idle
+    // allocation while the system is at its critical commit threshold.
+    if adaptive && crate::residency::critical_commit() {
+        trim_idle_snapshots();
+        return;
+    }
+    let budget = if adaptive && crate::residency::pressured() { 128 << 20 } else { KEPT };
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    if ordered_snapshots() {
+        let at = pool.partition_point(|old| old.capacity() >= v.capacity());
+        pool.insert(at, v);
+    } else {
+        pool.push(v);
+        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    }
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+        if (adaptive || kept > 0) && total > budget {
             break;
         }
         kept += 1;
@@ -2817,7 +2868,10 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        if ordered_snapshots() && crate::residency::critical_commit() {
+            idle_ms = idle_ms.min(250);
+        }
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -2850,7 +2904,7 @@ pub(crate) fn let_go_idle() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
@@ -5236,6 +5290,12 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+// Experimental: reuse existing fine-grid/tail windows under a shared lock.
+fn shared_window_lookup() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_WINDOW_LOOKUP").is_some_and(|v| v == "1"))
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -5256,27 +5316,30 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
-    // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    let select = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
+        if unsized_ask && tails() {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+        } else if any && fine() && !unsized_ask {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            holder(there, address, end).unwrap_or(named)
+        } else {
+            named
+        }
+    };
+    // Keep note() and clone() under the lock, as required by let_go_idle.
+    // On a miss, recompute the selection under the exclusive lock.
+    let simple = !(unsized_ask && tails()) && !(any && fine() && !unsized_ask);
+    if simple || shared_window_lookup() {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        let key = if simple { named } else { select(&map) };
+        if let Some(shadow) = map.get(&key) {
             note(shadow);
             return Some(shadow.clone());
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
-    } else if any && fine() && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        holder(there, address, end).unwrap_or(named)
-    } else {
-        named
-    };
+    let (start, len) = select(&map);
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());

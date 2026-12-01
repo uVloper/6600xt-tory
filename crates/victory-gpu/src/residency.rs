@@ -1,11 +1,13 @@
 ﻿//! Host-memory admission for speculative texture work and reusable upload storage.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
+static RECLAIM_REQUESTED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -18,12 +20,23 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static ABOVE_SOFT: AtomicBool = AtomicBool::new(false);
+static ABOVE_HARD: AtomicBool = AtomicBool::new(false);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+        RECLAIM_REQUESTED.store(true, Ordering::Release);
         RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
     }
+}
+
+pub(crate) fn reclaim_requested() -> bool {
+    RECLAIM_REQUESTED.load(Ordering::Acquire)
+}
+
+pub(crate) fn take_reclaim_request() -> bool {
+    RECLAIM_REQUESTED.swap(false, Ordering::AcqRel)
 }
 
 thread_local! {
@@ -42,6 +55,49 @@ pub(crate) fn upload_refused() -> bool {
     crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
 }
 
+fn configured_limits() -> (Option<u64>, Option<u64>) {
+    static LIMITS: OnceLock<(Option<u64>, Option<u64>)> = OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let bytes = |name| std::env::var(name).ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .and_then(|value| value.checked_mul(MIB))
+            .filter(|&value| value != 0);
+        (bytes("VICTORY_COMMIT_SOFT_MIB"), bytes("VICTORY_COMMIT_HARD_MIB"))
+    })
+}
+
+fn commit_ceiling(limit: u64, configured: (Option<u64>, Option<u64>)) -> (u64, u64) {
+    let hard = configured.1.unwrap_or_else(|| limit.saturating_sub(1536 * MIB))
+        .min(limit.saturating_sub(256 * MIB));
+    let soft = configured.0.unwrap_or_else(|| limit.saturating_sub(4 * GIB)).min(hard);
+    (soft, hard)
+}
+
+/// GlobalMemoryStatusEx's commit fields may reflect a lower process limit.
+/// Use the system-wide total for configured MiB ceilings and honor the
+/// smaller process headroom for decisions to admit speculative work.
+fn update_commit(status: &MEMORYSTATUSEX) -> u64 {
+    let mut perf = PERFORMANCE_INFORMATION::default();
+    perf.cb = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: perf is writable for its full, correctly reported size.
+    let system = unsafe { GetPerformanceInfo(&mut perf, perf.cb) } != 0;
+    let mut available = status.ullAvailPageFile;
+    let (soft, hard) = if system {
+        let page = perf.PageSize as u64;
+        let total = (perf.CommitTotal as u64).saturating_mul(page);
+        let limit = (perf.CommitLimit as u64).saturating_mul(page);
+        let (soft, hard) = commit_ceiling(limit, configured_limits());
+        available = available.min(limit.saturating_sub(total));
+        (total >= soft, total >= hard)
+    } else {
+        (available <= 4 * GIB, available <= 1536 * MIB)
+    };
+    AVAILABLE_COMMIT.store(available, Ordering::Relaxed);
+    ABOVE_SOFT.store(soft, Ordering::Relaxed);
+    ABOVE_HARD.store(hard, Ordering::Relaxed);
+    available
+}
+
 fn sample_commit(now: u64) -> u64 {
     let next = NEXT_COMMIT_SAMPLE.load(Ordering::Relaxed);
     if now >= next
@@ -50,7 +106,7 @@ fn sample_commit(now: u64) -> u64 {
             .is_ok()
         && let Some(status) = memory_status()
     {
-        AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        update_commit(&status);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
@@ -76,7 +132,8 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_upload_reserve(sample_commit(now), bake)
+    let available = sample_commit(now);
+    (bake || !ABOVE_HARD.load(Ordering::Relaxed)) && has_upload_reserve(available, bake)
 }
 
 /// Whether the staging allocator may commit a brand-new OS upload buffer
@@ -87,7 +144,8 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    let available = sample_commit(now);
+    (bake || !ABOVE_HARD.load(Ordering::Relaxed)) && has_growth_reserve(available, bake)
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -106,10 +164,10 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
-    let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
+    let (physical, commit) = (status.ullAvailPhys, update_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = ABOVE_SOFT.load(Ordering::Relaxed) || next_pressure(was, physical, commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -143,7 +201,9 @@ pub(crate) fn pressured() -> bool {
 /// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+        || sample_commit(now) < 1536 * MIB
+        || ABOVE_HARD.load(Ordering::Relaxed)
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The

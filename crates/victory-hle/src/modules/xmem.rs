@@ -520,7 +520,55 @@ struct Physical {
     holes: HashMap<usize, usize>,
 }
 
+fn skip_empty_remaps() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_SKIP_EMPTY_REMAPS").is_some_and(|v| v == "1"));
+    *ON
+}
+
+fn reuse_identical_view_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_REUSE_IDENTICAL_VIEW").is_some_and(|v| v == "1"));
+    *ON
+}
+
 impl Physical {
+    // Only whole, isolated, file-backed views with the exact same section
+    // and offsets. No partial view, protection reset or alias may be elided.
+    // Caller holds PHYSICAL and the GPU remapping guard.
+    fn reusable_view(&self, base: usize, pages: &[usize]) -> Option<Slice> {
+        if pages.is_empty() || pages.len() > 16 || base % PAGE != 0 { return None; }
+        let len = pages.len() * PAGE;
+        let (bytes, first) = self.views.get(&base)?;
+        if *bytes != len || first.section.backing_file.is_none() { return None; }
+        {
+            let table = page_table();
+            if !pages.iter().enumerate().all(|(i, page)| table.pages.get(page).is_some_and(|s| {
+                Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + i
+            })) { return None; }
+        }
+        {
+            let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+            for i in 0..pages.len() {
+                let slice = Slice { section: first.section.clone(), index: first.index + i };
+                if shown.at(&slice).as_slice() != [(base + i * PAGE, PAGE)] { return None; }
+            }
+        }
+        // A remap restores PAGE_READWRITE. Only reuse a currently committed
+        // whole view with that exact protection; otherwise run original path.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let got = unsafe { VirtualQueryEx(GetCurrentProcess(), base as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 || info.AllocationBase as usize != base || info.BaseAddress as usize != base
+            || info.RegionSize != len || info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE
+            || info.Type != windows_sys::Win32::System::Memory::MEM_MAPPED { return None; }
+        Some(first.clone())
+    }
+
+    fn no_views(&self, base: usize, len: usize) -> bool {
+        if len == 0 { return true; }
+        let Some(end) = base.checked_add(len) else { return false; };
+        !self.views.range(..=base).next_back().is_some_and(|(&at, (size, _))| at.saturating_add(*size) > base)
+            && self.views.range(base..end).next().is_none()
+    }
+
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
         self.views
@@ -1227,11 +1275,28 @@ pub extern "system" fn XMemMapPhysicalPages(
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
+    // An unmap with no tracked views has no mapping, protection or GPU
+    // notification to perform. Keep the physical lock for the decision.
+    if skip_empty_remaps() && pages.is_none() && n.checked_mul(PAGE).is_some_and(|len| physical.no_views(base, len)) {
+        return address;
+    }
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
     let _changing = victory_gpu::title_memory_remapping();
+    if reuse_identical_view_on() {
+        if let Some(slice) = pages.as_deref().and_then(|p| physical.reusable_view(base, p)) {
+            // Same physical view stays mapped. Still invalidate descriptor,
+            // texback and guard state and re-register its GPU-side census.
+            victory_gpu::title_memory_remapped(base, n * PAGE);
+            victory_gpu::title_memory_view(base, n * PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+            static REUSED: AtomicU64 = AtomicU64::new(0);
+            let count = REUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if count.is_power_of_two() { tracing::info!(count, "identical isolated physical views reused"); }
+            return address;
+        }
+    }
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
@@ -1314,10 +1379,17 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
+    if skip_empty_remaps() && from == 0 && physical.no_views(to, len) {
+        return true;
+    }
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
     unmap(&mut physical, to, len);
-    for k in (0..len).step_by(PAGE) {
+    let group = alias_runs() && from != 0 && to % PAGE == 0 && from % PAGE == 0
+        && len % PAGE == 0 && to.checked_add(len).zip(from.checked_add(len))
+            .is_some_and(|(to_end, from_end)| to_end <= from || from_end <= to);
+    let mut k = 0;
+    while k < len {
         if from == 0 {
             break;
         }
@@ -1325,11 +1397,45 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         let Some(slice) = physical.slice_at(at) else {
             return false;
         };
+        // Only combine pages in a known single placeholder. The title can
+        // coalesce placeholders itself; show() still handles that case.
+        // Disjoint source/destination is required to preserve sequential
+        // alias semantics for overlapping copies.
+        if group {
+            let dst = to + k;
+            let bytes = physical.holes.get(&dst).copied().unwrap_or(0);
+            if bytes > PAGE && bytes <= len - k && bytes <= 16 * PAGE
+                && bytes % PAGE == 0
+                && (1..bytes / PAGE).all(|i| {
+                    !physical.holes.contains_key(&(dst + i * PAGE))
+                        && physical.slice_at(at + i * PAGE).is_some_and(|next| {
+                            Arc::ptr_eq(&slice.section, &next.section)
+                                && next.index == slice.index + i
+                        })
+                })
+            {
+                if map(&mut physical, dst, bytes, slice.clone()) {
+                    k += bytes;
+                    continue;
+                }
+                // A stale placeholder hint or failed commit: retry with
+                // the original single-page mapping path.
+            }
+        }
         if !map(&mut physical, to + k, PAGE, slice) {
             return false;
         }
+        k += PAGE;
     }
     true
+}
+
+/// Experimental coalescing of physical alias views, off by default.
+fn alias_runs() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("VICTORY_ALIAS_RUNS").is_some_and(|v| v == "1")
+    });
+    *ON
 }
 
 /// [`map_alias`] of many ranges, in order.
@@ -2179,6 +2285,11 @@ mod tests {
         assert!(!a.is_null() && !b.is_null());
         let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
         assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        // The identical isolated view must retain all its bytes, whether
+        // the optional reuse path or the original remap is selected.
+        unsafe { a.cast::<u8>().write(42); }
+        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        assert_eq!(unsafe { a.cast::<u8>().read() }, 42);
 
         // The same page at a second address shows the same bytes.
         assert_eq!(

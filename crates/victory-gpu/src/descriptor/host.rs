@@ -988,6 +988,16 @@ impl TextureQueue {
     ///   (run 52: 98% of the drawn pixels had no colour texture in the
     ///   first 3D frames).
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
+        static BOUNDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.due_order(frame, max, *BOUNDED.get_or_init(|| {
+            std::env::var_os("VICTORY_BOUNDED_TEXTURE_ORDER").is_some_and(|v| v == "1")
+        }))
+    }
+
+    fn due_order(&self, frame: u64, max: usize, bounded: bool) -> Vec<(u32, u64)> {
+        if max == 0 {
+            return Vec::new();
+        }
         let mut again: Vec<(u64, u32, u64)> = Vec::new();
         let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
         for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
@@ -996,6 +1006,29 @@ impl TextureQueue {
         }
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+        if bounded {
+            // Write numbers are unique, so partial selection preserves the
+            // exact service order of the full sort, including both ends.
+            if again.len() > max {
+                again.select_nth_unstable_by(max, newest_first);
+                again.truncate(max);
+            }
+            let remaining = max - again.len();
+            if remaining == 0 {
+                fresh.clear();
+            } else if fresh.len() > remaining {
+                let newest = remaining.div_ceil(2);
+                let oldest = remaining / 2;
+                fresh.select_nth_unstable_by(newest, newest_first);
+                if oldest != 0 {
+                    let tail = fresh.len() - oldest;
+                    fresh[newest..].select_nth_unstable_by(tail - newest, newest_first);
+                    fresh.drain(newest..tail);
+                } else {
+                    fresh.truncate(newest);
+                }
+            }
+        }
         again.sort_unstable_by(newest_first);
         fresh.sort_unstable_by(newest_first);
         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
@@ -5351,6 +5384,24 @@ mod tests {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    #[test]
+    fn bounded_texture_order_matches_full_sort() {
+        let mut q = TextureQueue::default();
+        for i in 0..257u32 {
+            let index = (i * 73) % 257;
+            q.written(index, u64::from(i / 5), u64::from(i % 7), false);
+            let write = q.slots[&index].write;
+            if i % 3 == 0 {
+                q.partly(index, write, u64::from(i % 7), 4096);
+            }
+        }
+        for frame in 0..9 {
+            for max in 0..260 {
+                assert_eq!(q.due_order(frame, max, true), q.due_order(frame, max, false));
+            }
+        }
     }
 
     /// Slots held back for lack of room on the card are not handed out

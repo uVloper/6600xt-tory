@@ -122,14 +122,39 @@ pub(crate) struct Span {
     bytes: u64,
 }
 
-pub(crate) fn finished_readback(kind: &'static str, took: std::time::Duration, bytes: u64) {
+pub(crate) struct RelayReadback {
+    end: u64,
+    frame: u64,
+}
+
+pub(crate) fn finished_relay_readback(took: std::time::Duration, bytes: u64) -> Option<RelayReadback> {
     if !enabled() {
-        return;
+        return None;
     }
     let end = ticks();
     let elapsed = (took.as_nanos() * u128::from(frequency()) / 1_000_000_000) as u64;
-    put(Event { frame: current(), thread: thread(), kind,
+    let frame = current();
+    put(Event { frame, thread: thread(), kind: "relay_readback",
         start: end.saturating_sub(elapsed), end, resource: 0, bytes });
+    Some(RelayReadback { end, frame })
+}
+
+impl RelayReadback {
+    pub(crate) fn merged(self, by_land: bool, resources: impl Iterator<Item = (u64, u64)>) {
+        let thread = thread();
+        let end = ticks();
+        let frame = current();
+        let kind = if by_land { "relay_land_cpu" } else { "relay_merge_cpu" };
+        let mut totals = std::collections::BTreeMap::<u64, u64>::new();
+        for (resource, bytes) in resources {
+            *totals.entry(resource).or_default() += bytes;
+        }
+        for (resource, bytes) in totals {
+            put(Event { frame: self.frame, thread, kind: "relay_resource",
+                start: self.end, end: self.end, resource, bytes });
+            put(Event { frame, thread, kind, start: self.end, end, resource, bytes });
+        }
+    }
 }
 
 pub(crate) fn recorded(took: std::time::Duration) {

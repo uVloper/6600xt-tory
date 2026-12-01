@@ -10,7 +10,9 @@ param(
     [switch]$Safe,
     [switch]$RayTracing,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
+    [switch]$Capture,
+    [string]$ProbeExe
 )
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
@@ -26,7 +28,9 @@ if ($Safe) {
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
-$victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
+$victory = if ($ProbeExe) { (Resolve-Path -LiteralPath $ProbeExe -ErrorAction Stop).Path } else {
+    Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
+}
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; return }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
 # (Other settings left over in this window go; where your files are stays.)
@@ -35,4 +39,11 @@ Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-O
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --console series-s --execute } finally { Pop-Location }
+try {
+    if ($Capture -or $ProbeExe) {
+        & (Join-Path $PSScriptRoot 'capture-play.ps1') -Program $victory `
+            -Arguments @('run', ('"' + $Exe + '"'), '--console', 'series-s', '--execute') -FrameProbe:([bool]$ProbeExe)
+    } else {
+        & $victory run $Exe --console series-s --execute
+    }
+} finally { Pop-Location }

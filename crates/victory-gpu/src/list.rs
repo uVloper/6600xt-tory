@@ -271,6 +271,52 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// Bound the *idle* pool, not live title lists or in-flight submissions.
+#[cfg(windows)]
+fn idle_limit_for(pressure: bool, critical: bool) -> (usize, u64) {
+    if critical { (16, 8 << 20) }
+    else if pressure { (64, 32 << 20) }
+    else { IDLE_MOST }
+}
+
+#[cfg(windows)]
+fn idle_limit() -> (usize, u64) {
+    idle_limit_for(crate::residency::pressured(), crate::residency::critical_commit())
+}
+
+/// Only lists already reset after completion enter IDLE. Release them
+/// without allocating a temporary Vec, or holding IDLE across a COM drop.
+/// Called from the submission sweep, never while allocating under another
+/// subsystem's lock. Do not wait for recording threads using IDLE.
+#[cfg(windows)]
+pub(crate) fn trim_idle_lists(emergency: bool) {
+    let (most, budget) = if emergency { (0, 0) } else { idle_limit() };
+    let mut count = 0usize;
+    for _ in 0..IDLE_MOST.0 {
+        let gone = {
+            let Ok(mut idle) = IDLE.try_lock() else { break };
+            if idle.0.len() <= most && idle.1 <= budget { break; }
+            let Some(Idle(list, bytes)) = idle.0.pop() else { break };
+            idle.1 -= bytes;
+            list
+        };
+        drop(gone);
+        count += 1;
+    }
+    if count != 0 {
+        tracing::info!(count, most, emergency, "idle host command lists released");
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn idle_list_limits_shrink_under_commit_pressure() {
+    assert_eq!(idle_limit_for(false, false), IDLE_MOST);
+    assert_eq!(idle_limit_for(true, false), (64, 32 << 20));
+    assert_eq!(idle_limit_for(false, true), (16, 8 << 20));
+    assert_eq!(idle_limit_for(true, true), (16, 8 << 20));
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -310,15 +356,17 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let (most, _) = idle_limit();
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= most {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
+        let (most, budget) = idle_limit();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < most && idle.1.saturating_add(bytes) <= budget {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }

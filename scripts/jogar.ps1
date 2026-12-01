@@ -1,4 +1,4 @@
-param([string]$Exe)
+param([string]$Exe, [switch]$Capturar)
 
 if (-not $Exe) {
     $Exe = Join-Path $env:USERPROFILE 'Downloads\GTA6.Xbox.meudump\game_scarlett_master.exe'
@@ -14,7 +14,7 @@ $original = @{}
 Get-ChildItem Env:VICTORY_* | ForEach-Object { $original[$_.Name] = $_.Value }
 try {
     $env:VICTORY_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'VIctory\cache-play2'
-    & (Join-Path $PSScriptRoot 'play-s.ps1') -Exe $Exe -More @{
+    & (Join-Path $PSScriptRoot 'play-s.ps1') -Exe $Exe -Capture:$Capturar -More @{
         VICTORY_PAGE_POOL_FILE = '1'
         VICTORY_L1_BUDGET_MIB = '4350'
     }

@@ -663,7 +663,14 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
         // SAFETY: a buffer of the size the library asks for.
         return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
     }
-    let mut bytes = vec![0u8; size];
+    // Saving a cache is optional; an allocation failure must not abort the
+    // game. If mapping failed, avoid a large private buffer under pressure.
+    if crate::residency::critical_commit() {
+        return Err(std::io::Error::other("pipeline cache save deferred: low commit headroom"));
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(std::io::Error::other)?;
+    bytes.resize(size, 0u8);
     // SAFETY: a buffer of the size the library asks for.
     unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
     std::fs::write(tmp, &bytes)

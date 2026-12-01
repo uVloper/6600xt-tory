@@ -432,6 +432,11 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+fn sweep_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0"))
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -439,14 +444,14 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
+    if !sweep_enabled() {
         return;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    let interval = if crate::residency::reclaim_requested() { 100 } else { 1000 };
+    if now < last.saturating_add(interval)
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -456,7 +461,13 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    let emergency = crate::residency::take_reclaim_request();
+    if emergency || crate::residency::critical_commit() {
+        crate::pool::trim_idle();
+        crate::shadow::trim_idle_snapshots();
+    }
+    if emergency || crate::residency::pressured() || crate::residency::critical_commit() {
+        crate::list::trim_idle_lists(emergency);
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
@@ -1995,10 +2006,47 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+/// Allocation can happen while a texture, staging or shadow lock is held.
+/// Take only spare objects here. The submission sweep handles idle live
+/// copies and their fence-ordered retirement outside those allocation locks.
+fn retry_buffer<T>(
+    kind: &'static str, bytes: u64, mut allocate: impl FnMut() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    match allocate() {
+        Err(error) if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
+            crate::residency::allocation_error(&error);
+            // A storm of OOMs must not run the same cache scans on every
+            // recording thread. Keep the actual retry for each caller:
+            // another thread may have released memory meanwhile.
+            static NEXT_TRIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now = coarse_ms();
+            let next = NEXT_TRIM.load(Ordering::Relaxed);
+            let trim = now >= next && NEXT_TRIM.compare_exchange(
+                next, now.saturating_add(100), Ordering::Relaxed, Ordering::Relaxed,
+            ).is_ok();
+            if trim {
+                // Idle command lists are dropped by sweep(), not here:
+                // their destructors may take other subsystem locks.
+                crate::pool::trim_idle();
+                crate::shadow::trim_idle_snapshots();
+                trim_spare_chunks();
+            }
+            let retry = allocate();
+            let attempt = RETRIES.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if trim || retry.is_ok() || attempt.is_power_of_two() {
+                tracing::warn!(kind, bytes, attempt, trim_attempted = trim, recovered = retry.is_ok(), "D3D12 buffer allocation retried");
+            }
+            retry
+        }
+        result => result,
+    }
+}
+
 /// Drops spare scratch chunks kept idle when host memory is pressured.
 fn trim_spare_chunks() {
     let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut spare) = SPARE.try_lock() else { return };
         if spare.kept.is_empty() {
             return;
         }
@@ -3443,6 +3491,11 @@ struct RelayFetch {
     had: crate::land::Had,
 }
 
+fn relay_scan_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_SCAN").is_some_and(|v| v == "1"))
+}
+
 /// The thread that lands flights ([`relay`]): as soon as the card has run
 /// the first flights of the line it takes them, with what follows them,
 /// and does what they left to do ([`Host::relay_land`]); else it waits for
@@ -3467,20 +3520,19 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<u64>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some(flight.fence),
-                        _ => None,
-                    })
-                    .collect();
-                // SAFETY: a plain query.
+                // Same prefix rule as landable(), without allocating and
+                // visiting the whole queue for every relay wakeup.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                let n = landable(&fences, completed);
+                let n = if relay_scan_on() {
+                    line.line.iter().position(|l| matches!(l, Late::Run(flight) if flight.fence > completed)).unwrap_or(line.line.len())
+                } else {
+                    let fences: Vec<Option<u64>> = line.line.iter().map(|l| match l {
+                        Late::Run(flight) => Some(flight.fence), _ => None,
+                    }).collect();
+                    landable(&fences, completed)
+                };
                 if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or(0));
+                    break Err(match line.line.first() { Some(Late::Run(flight)) => flight.fence, _ => 0 });
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -4669,7 +4721,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
-                let flags: Vec<(usize, u32, bool)> = plan
+                let flags = plan
                     .ranges
                     .iter()
                     .filter(|r| !r.picked)
@@ -4679,9 +4731,17 @@ impl Host {
                             let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
                             (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
                         })
-                    })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                    });
+                let fetched = if relay_scan_on() {
+                    // Keep the union of flagged pieces only. Multiple ranges
+                    // can cover the same piece: a single true flag suffices.
+                    let mut keys: Vec<_> = flags.filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+                    keys.sort_unstable();
+                    keys.dedup();
+                    keys
+                } else {
+                    flagged_pieces(&flags.collect::<Vec<_>>())
+                };
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
@@ -4817,7 +4877,7 @@ impl Host {
             })()
         };
         #[cfg(feature = "diagnostics")]
-        crate::timeline::probe::finished_readback("relay_readback", waiting.elapsed(), total);
+        let readback = crate::timeline::probe::finished_relay_readback(waiting.elapsed(), total);
         let after = match ran {
             Ok(after) => after,
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)")),
@@ -4877,6 +4937,10 @@ impl Host {
             }
         }
         land::spent(land::stat::CARD, merging);
+        #[cfg(feature = "diagnostics")]
+        if let Some(readback) = readback {
+            readback.merged(land::on(), pieces.iter().map(|(shadow, lo, hi, _)| (shadow.id(), (hi - lo) as u64)));
+        }
         COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
         if let Some(f) = fetch.as_mut() {
             if let Some(check) = &check {
@@ -5613,7 +5677,9 @@ impl Host {
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
+        } else if late_free_present()
+            && ((sweep_enabled() && crate::residency::reclaim_requested()) || now_ms() > SWEPT.load(Ordering::Relaxed) + 1500)
+        {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
@@ -6366,9 +6432,11 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
+            if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                crate::residency::allocation_error(&e);
+                fail(format_args!("D3D12 ran out of memory when recording a host command list ({e})"));
+            }
+            fail(format_args!("a host command list did not close ({e})"));
         }
     }
 
@@ -8676,33 +8744,26 @@ impl Host {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
-            self.device
-                .create_counted_resource(
-                    &heap,
-                    not_resident(),
-                    &desc,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    b.Map(0, None, Some(&mut data))
-                })
-        };
+        let made = retry_buffer("upload", size, || {
+            let mut buffer = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: a new CPU-visible buffer, owned and mapped by this attempt.
+            unsafe {
+                self.device.create_counted_resource(
+                    &heap, not_resident(), &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer,
+                )?;
+                let buffer: ID3D12Resource = buffer.ok_or_else(windows::core::Error::empty)?;
+                resident(&self.device, &buffer)?;
+                buffer.Map(0, None, Some(&mut data))?;
+                Ok((buffer, data.cast()))
+            }
+        });
         #[cfg(feature = "diagnostics")]
-        if made.is_ok()
-            && let Some(b) = &buffer
-        {
-            crate::book::made(b, || "an upload buffer".into());
+        if let Ok((buffer, _)) = &made {
+            crate::book::made(buffer, || "an upload buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(buffer) => Some(buffer),
             Err(e) => {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
@@ -9567,34 +9628,27 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
-            self.device
-                .create_counted_resource(
-                    &heap,
-                    not_resident(),
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
-                    b.Map(0, None, Some(&mut data))
-                })
-        };
+        let made = retry_buffer("shared", size, || {
+            let mut buffer = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: a new CPU-visible buffer, owned and mapped by this attempt.
+            unsafe {
+                self.device.create_counted_resource(
+                    &heap, not_resident(), &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer,
+                )?;
+                let buffer: ID3D12Resource = buffer.ok_or_else(windows::core::Error::empty)?;
+                resident(&self.device, &buffer)?;
+                mapped(&self.device)?;
+                buffer.Map(0, None, Some(&mut data))?;
+                Ok((buffer, data.cast()))
+            }
+        });
         #[cfg(feature = "diagnostics")]
-        if made.is_ok()
-            && let Some(b) = &buffer
-        {
-            crate::book::made(b, || "a shared buffer".into());
+        if let Ok((buffer, _)) = &made {
+            crate::book::made(buffer, || "a shared buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(buffer) => Some(buffer),
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
@@ -9708,25 +9762,25 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
-            self.device.create_counted_resource(
-                &heap,
-                not_resident(),
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut buffer,
-            )
-        };
+        let made = retry_buffer("unordered access", size, || {
+            let mut buffer = None;
+            // SAFETY: a new device-local buffer, owned by this attempt.
+            unsafe {
+                self.device.create_counted_resource(
+                    &heap, not_resident(), &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer,
+                )?;
+                let buffer: ID3D12Resource = buffer.ok_or_else(windows::core::Error::empty)?;
+                resident(&self.device, &buffer)?;
+                mapped(&self.device)?;
+                Ok(buffer)
+            }
+        });
         #[cfg(feature = "diagnostics")]
-        if let Some(b) = &buffer {
-            crate::book::made(b, || "an unordered access buffer".into());
+        if let Ok(buffer) = &made {
+            crate::book::made(buffer, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
         match made {
-            Ok(()) => buffer,
+            Ok(buffer) => Some(buffer),
             Err(e) => {
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None

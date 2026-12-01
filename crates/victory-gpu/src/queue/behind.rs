@@ -273,7 +273,12 @@ impl<W: Work> Lane<W> {
         let mut folded = false;
         {
             let state = self.lock();
+            static INDEX: OnceLock<bool> = OnceLock::new();
+            let index = *INDEX.get_or_init(|| std::env::var_os("VICTORY_QUEUE_HEAD_INDEX").is_some_and(|v| v == "1"));
+            let mut previous = None;
             for e in state.items.iter().take_while(|e| e.number < limit) {
+                if index && previous == Some(e.queue) { continue; }
+                previous = Some(e.queue);
                 if !heads.iter().any(|h| h.1 == e.queue) {
                     heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
                     folded |= e.what.folded();

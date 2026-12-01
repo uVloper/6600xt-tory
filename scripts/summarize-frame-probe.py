@@ -65,6 +65,36 @@ def around(events, starts, start, end):
     ] if event["end_ticks"] > start)
 
 
+def relay_resources(run, entries, start, end, scale):
+    merges = {
+        (e["thread"], e["start_ticks"], e["resource"]): e
+        for e in entries if e["kind"] in ("relay_land_cpu", "relay_merge_cpu")
+    }
+    resources = collections.defaultdict(list)
+    for e in entries:
+        if e["kind"] == "relay_resource":
+            resources[e["thread"], e["start_ticks"]].append(e)
+    rows, ordinal = [], collections.Counter()
+    for e in sorted(entries, key=lambda row: row["end_ticks"]):
+        if e["kind"] != "relay_readback" or not start <= e["end_ticks"] < end:
+            continue
+        batch = e["thread"], e["end_ticks"]
+        ordinal[e["frame"]] += 1
+        for r in resources[batch] or [None]:
+            merged = merges.get((*batch, r["resource"])) if r else None
+            rows.append({
+                "frame": e["frame"], "call": ordinal[e["frame"]], "batch_qpc": batch[1],
+                "fetch_ms": (e["end_ticks"] - e["start_ticks"]) * scale,
+                "batch_bytes": e["bytes"],
+                "shadow_id": r["resource"] if r else None,
+                "shadow_bytes": r["bytes"] if r else None,
+                "host_consumer": merged["kind"] if merged else None,
+                "frames_until_host_merge": merged["frame"] - e["frame"] if merged else None,
+                "ms_until_host_merge": (merged["end_ticks"] - e["end_ticks"]) * scale if merged else None,
+            })
+    write(run / "relay-readbacks.csv", rows)
+
+
 def main(run):
     with (run / "probe-window.json").open(encoding="utf-8-sig") as stream:
         window = json.load(stream)
@@ -81,6 +111,7 @@ def main(run):
     global LOOKBACK
     LOOKBACK = frequency * 30
     scale = 1000 / frequency
+    relay_resources(run, entries, start, end, scale)
     frames = sorted((e for e in entries if e["kind"] == "frame_end"), key=lambda e: e["start_ticks"])
     valid = [(a, b) for a, b in zip(frames, frames[1:]) if a["start_ticks"] >= start and b["start_ticks"] <= end]
     gpu_events = sorted((e for e in entries if e["kind"] == "gpu"), key=lambda e: e["start_ticks"])

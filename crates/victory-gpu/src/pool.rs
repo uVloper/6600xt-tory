@@ -67,6 +67,18 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
+/// Drops only empty blocks, including slices whose existing retirement
+/// conditions are satisfied. Callers may already hold either pool's lock.
+pub(crate) fn trim_idle() {
+    let tick = now();
+    if let Ok(mut pool) = TEXTURES.try_lock() {
+        pool.reclaim(tick, 0, true);
+    }
+    if let Ok(mut pool) = STAGING.try_lock() {
+        pool.reclaim(tick, 0, true);
+    }
+}
+
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
         Some([budget, used, ..]) if budget != 0 && keep => {

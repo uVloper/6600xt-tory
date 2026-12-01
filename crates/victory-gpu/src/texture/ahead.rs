@@ -79,7 +79,40 @@ pub(crate) enum Taken {
 
 static QUEUE: (Mutex<VecDeque<Arc<Job>>>, Condvar) = (Mutex::new(VecDeque::new()), Condvar::new());
 /// Those on their way, by host copy ([`HostTexture::serial`]).
-static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
+// Serial identifies a host copy; callbacks still finish before removal.
+enum PendingJobs {
+    List(Vec<(u64, Arc<Job>)>),
+    Indexed(std::collections::BTreeMap<u64, Arc<Job>>),
+}
+impl PendingJobs {
+    fn get(&self, serial: &u64) -> Option<&Arc<Job>> {
+        match self {
+            Self::List(jobs) => jobs.iter().find(|(s, _)| s == serial).map(|(_, j)| j),
+            Self::Indexed(jobs) => jobs.get(serial),
+        }
+    }
+    fn contains_key(&self, serial: &u64) -> bool { self.get(serial).is_some() }
+    fn len(&self) -> usize {
+        match self { Self::List(jobs) => jobs.len(), Self::Indexed(jobs) => jobs.len() }
+    }
+    fn is_empty(&self) -> bool { self.len() == 0 }
+    fn insert(&mut self, serial: u64, job: Arc<Job>) {
+        match self {
+            Self::List(jobs) => jobs.push((serial, job)),
+            Self::Indexed(jobs) => { jobs.insert(serial, job); }
+        }
+    }
+    fn remove_finished(&mut self, done: &[Arc<Job>]) {
+        match self {
+            Self::List(jobs) => jobs.retain(|(serial, _)| !done.iter().any(|job| job.copy.serial == *serial)),
+            Self::Indexed(jobs) => { for job in done { jobs.remove(&job.copy.serial); } }
+        }
+    }
+}
+static ON_THEIR_WAY: std::sync::LazyLock<Mutex<PendingJobs>> = std::sync::LazyLock::new(|| {
+    let indexed = std::env::var_os("VICTORY_TEXTURE_JOB_INDEX").is_some_and(|v| v == "1");
+    Mutex::new(if indexed { PendingJobs::Indexed(std::collections::BTreeMap::new()) } else { PendingJobs::List(Vec::new()) })
+});
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
@@ -102,7 +135,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let copy = crate::resource::host_copy(resource)?;
     if copy.ahead.load(Relaxed) == PENDING {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+        return way.get(&copy.serial).map(|job| Taken::Known(job.clone()));
     }
     let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
     if !crate::residency::allow_staging_growth(false)
@@ -137,7 +170,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        way.push((job.copy.serial, job.clone()));
+        way.insert(job.copy.serial, job.clone());
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
     }
     Some(Taken::New(job))
@@ -177,7 +210,7 @@ pub(crate) fn listed(copy: &HostTexture) {
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
+    while way.contains_key(&copy.serial) && started.elapsed().as_millis() < 1000 {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
@@ -342,7 +375,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
     // their `FLIPS` entries so `drain()` observes every flip ready to apply.
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        way.remove_finished(&jobs);
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
         LANDED.notify_all();
     }
