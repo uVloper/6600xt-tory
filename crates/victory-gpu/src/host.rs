@@ -8915,8 +8915,9 @@ impl Host {
             }
         });
         #[cfg(feature = "diagnostics")]
-        if let Ok((buffer, _)) = &made {
+        if let Ok((buffer, data)) = &made {
             crate::book::made(buffer, || "an upload buffer".into());
+            crate::cpumap::mapped(buffer, *data, size, 0);
         }
         match made {
             Ok(buffer) => Some(buffer),
@@ -9800,8 +9801,9 @@ impl Host {
             }
         });
         #[cfg(feature = "diagnostics")]
-        if let Ok((buffer, _)) = &made {
+        if let Ok((buffer, data)) = &made {
             crate::book::made(buffer, || "a shared buffer".into());
+            crate::cpumap::mapped(buffer, *data, size, 1);
         }
         match made {
             Ok(buffer) => Some(buffer),
@@ -9886,6 +9888,12 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        #[cfg(feature = "diagnostics")]
+        if made.is_ok()
+            && let Some(b) = buffer.as_ref()
+        {
+            crate::cpumap::mapped(b, data.cast(), size, 2);
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {

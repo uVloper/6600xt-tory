@@ -709,6 +709,41 @@ fn log_memory_map() {
             )
         })
         .collect();
+    // Write-combined allocations by whose they are: a CPU mapping of a
+    // buffer of ours (`crate::cpumap`), and else by their whole size.
+    let mut ours = [0u64; 3];
+    let mut theirs: HashMap<usize, (u64, u64)> = HashMap::new();
+    for r in regions.iter().filter(|r| r.3 && kind(r) == 5) {
+        match crate::cpumap::owner(r.1) {
+            Some(k) => ours[usize::from(k).min(2)] += r.2 as u64,
+            None => {
+                let e = theirs.entry(whole.get(&r.0).copied().unwrap_or(0)).or_default();
+                e.0 += 1;
+                e.1 += r.2 as u64;
+            }
+        }
+    }
+    let mut theirs: Vec<(usize, (u64, u64))> = theirs.into_iter().collect();
+    theirs.sort_by_key(|t| std::cmp::Reverse(t.1.1));
+    let not_ours: u64 = theirs.iter().map(|t| t.1.1).sum();
+    tracing::info!(
+        "memory map, write-combined by owner (committed): ours {} MB ({} upload {} MB, {} {} MB, {} {} MB); not \
+         a mapping of ours {} MB, by allocation size: {}",
+        ours.iter().sum::<u64>() >> 20,
+        crate::cpumap::KINDS[0],
+        ours[0] >> 20,
+        crate::cpumap::KINDS[1],
+        ours[1] >> 20,
+        crate::cpumap::KINDS[2],
+        ours[2] >> 20,
+        not_ours >> 20,
+        theirs
+            .iter()
+            .take(12)
+            .map(|(size, (n, bytes))| format!("{n} regions of {:.2} MB allocations: {} MB", *size as f64 / (1 << 20) as f64, bytes >> 20))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
     tracing::info!(
         "memory map, other private allocations by size, the {} biggest groups of {} (committed): {}",
         biggest.len(),
