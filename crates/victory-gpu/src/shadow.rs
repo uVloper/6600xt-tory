@@ -5466,6 +5466,35 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 #[allow(clippy::type_complexity)]
 static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
 
+/// The live host copy whose buffer is `raw` and that holds title memory
+/// `[address, end)`, found among the windows, the copies of title buffers
+/// and the exact copies of views. For a descriptor slot that shows another
+/// copy than the one its view looks up now (`draw::heap_buffer_pass`): the
+/// slot's copy is the one shaders read, so it is the one to bring up to
+/// date. `None` if no map holds it any more.
+pub(crate) fn shown_by(raw: *mut std::ffi::c_void, address: u64, end: u64) -> Option<Arc<Shadow>> {
+    use windows::core::Interface;
+    let holds = |s: &Arc<Shadow>| s.buffer.as_raw() == raw && s.start <= address && s.start + s.len >= end;
+    {
+        let exact = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((s, _)) = exact.1.range((address, 0)..=(address, u64::MAX)).map(|(_, v)| v).find(|(s, _)| holds(s)) {
+            return Some(s.clone());
+        }
+    }
+    {
+        let map = buffers_read();
+        let found = map.range(..=(address, usize::MAX)).rev().take(64).filter_map(|(_, e)| e.shadow.as_ref()).find(|s| holds(s));
+        if let Some(s) = found {
+            return Some(s.clone());
+        }
+    }
+    // Windows start at most one cell below an ask without a length, and
+    // asks with one start in their own cell or a window that holds them.
+    let low = (address & !(WINDOW - 1)).saturating_sub(WINDOW);
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    loose.range((low, 0)..=(address, u64::MAX)).map(|(_, s)| s).find(|s| holds(s)).cloned()
+}
+
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 

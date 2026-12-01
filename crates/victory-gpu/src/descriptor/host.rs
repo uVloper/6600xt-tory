@@ -2965,6 +2965,14 @@ impl HostHeap {
         }
     }
 
+    /// The raw COM pointer of the host resource slot `index` views, without
+    /// taking a reference ([`HostHeap::kept_in`] clones). Compared only;
+    /// never dereferenced by the caller.
+    pub(crate) fn shown_raw(&self, index: u32) -> Option<*mut std::ffi::c_void> {
+        let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        kept.as_ref().map(windows::core::Interface::as_raw)
+    }
+
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()

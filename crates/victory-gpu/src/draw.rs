@@ -603,6 +603,18 @@ type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 /// read stale.
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
+/// Of those, the ones brought up to date in the copy their slot shows
+/// ([`shown_copy`]), since the start.
+pub(crate) static HEAP_VIEWS_REDIRECTED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the pass over the heap's buffer views brings up to date the copy
+/// a slot shows when it differs from the one its view looks up now (on by
+/// default; `VICTORY_SHOWN_COPY=0`: the looked-up copy, as before, and the
+/// slot is read stale).
+fn shown_copy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOWN_COPY").is_none_or(|v| v != "0"))
+}
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -930,10 +942,22 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let view = host.mirror(index, heap.handle(index)?, true)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
-        let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
-        #[cfg(feature = "diagnostics")]
-        if host.shows(index, &shadow.buffer) == Some(false) {
+        let (mut shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        // The slot may show another copy than the lookup finds now (made
+        // before a title buffer came or went over its memory, or before a
+        // window that holds it): shaders read the slot's, so that one is
+        // brought up to date and, for unordered views, looked at after.
+        if let Some(raw) = host.shown_raw(index)
+            && raw != shadow.buffer.as_raw()
+        {
+            #[cfg(feature = "diagnostics")]
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+            if shown_copy()
+                && let Some(shown) = crate::shadow::shown_by(raw, address, address + len)
+            {
+                HEAP_VIEWS_REDIRECTED.fetch_add(1, Ordering::Relaxed);
+                shadow = shown;
+            }
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
