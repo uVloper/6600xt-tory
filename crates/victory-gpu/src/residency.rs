@@ -98,10 +98,77 @@ fn update_commit(status: &MEMORYSTATUSEX) -> u64 {
     } else {
         (available <= 4 * GIB, available <= 1536 * MIB)
     };
+    // The card's share of the PC's memory runs out on its own, with commit
+    // left: what is admitted counts the smaller room.
+    let available = available.min(update_shared());
     AVAILABLE_COMMIT.store(available, Ordering::Relaxed);
-    ABOVE_SOFT.store(soft, Ordering::Relaxed);
-    ABOVE_HARD.store(hard, Ordering::Relaxed);
+    ABOVE_SOFT.store(soft || SHARED_SOFT.load(Ordering::Relaxed), Ordering::Relaxed);
+    ABOVE_HARD.store(hard || SHARED_HARD.load(Ordering::Relaxed), Ordering::Relaxed);
     available
+}
+
+/// Whether the PC's memory the card may use (DXGI's non-local segment) is
+/// watched beside the system's commit (on by default;
+/// `VICTORY_SHARED_GUARD=0`: commit alone, as before).
+///
+/// Windows lets a card use at most about half the PC's RAM: 8 GB on a 16 GB
+/// PC. Every host copy of title memory (`Host::shared_buffer`), upload
+/// buffer, list scratch chunk and texture staging buffer is in that share.
+/// Once it is full the driver refuses allocations of 256 KiB with
+/// `E_OUTOFMEMORY` while the system still has commit left: the 01/12 run
+/// on a 16 GB PC failed thousands of them with 484 MiB of commit free and
+/// ended when a host list could not close. Vice-Tay (TaynanGT/Vice-Tay
+/// d7dd084, `docs/small-memory.md`, issue #1520) found the same end on 16
+/// GB and sizes its caches to that share.
+fn shared_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_GUARD").is_none_or(|v| v != "0"))
+}
+
+/// The card's share of the PC's memory: its budget, its use, and whether
+/// the use is past the soft and the hard line ([`shared_lines`]).
+static SHARED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static SHARED_SOFT: AtomicBool = AtomicBool::new(false);
+static SHARED_HARD: AtomicBool = AtomicBool::new(false);
+
+/// The soft and hard lines of use for a shared budget of `budget` bytes:
+/// a fifth (at least 1.5 GiB) and a sixteenth (at least 512 MiB) below it.
+/// On 16 GB (8 GiB budget): 6.4 and 7.5 GiB.
+fn shared_lines(budget: u64) -> (u64, u64) {
+    (budget.saturating_sub((budget / 5).max(1536 * MIB)), budget.saturating_sub((budget / 16).max(512 * MIB)))
+}
+
+#[cfg(test)]
+#[test]
+fn shared_lines_on_sixteen_gigabytes() {
+    let (soft, hard) = shared_lines(8 * GIB);
+    assert!(soft < hard && hard < 8 * GIB);
+    assert_eq!(hard, 8 * GIB - 512 * MIB);
+}
+
+/// Samples the card's share of the PC's memory. Returns the room left in it
+/// (`u64::MAX` when not known or not watched).
+fn update_shared() -> u64 {
+    if !shared_guard() {
+        return u64::MAX;
+    }
+    let Some([_, _, budget, used]) = crate::host::host().and_then(|h| h.video_memory()) else {
+        return u64::MAX;
+    };
+    if budget == 0 {
+        return u64::MAX;
+    }
+    SHARED[0].store(budget, Ordering::Relaxed);
+    SHARED[1].store(used, Ordering::Relaxed);
+    let (soft, hard) = shared_lines(budget);
+    SHARED_SOFT.store(used >= soft, Ordering::Relaxed);
+    SHARED_HARD.store(used >= hard, Ordering::Relaxed);
+    budget.saturating_sub(used)
+}
+
+/// For the log: the shared budget and use, in bytes.
+pub(crate) fn shared_memory() -> [u64; 2] {
+    [SHARED[0].load(Ordering::Relaxed), SHARED[1].load(Ordering::Relaxed)]
 }
 
 fn sample_commit(now: u64) -> u64 {
@@ -208,6 +275,8 @@ pub(crate) fn refresh() {
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
                 game_filled_gpu_texture_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
+                shared_budget_mib = SHARED[0].load(Ordering::Relaxed) >> 20,
+                shared_used_mib = SHARED[1].load(Ordering::Relaxed) >> 20,
                 "host memory pressure: limiting texture prefetch and idle upload storage"
             );
         } else {
