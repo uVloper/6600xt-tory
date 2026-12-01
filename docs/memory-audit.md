@@ -97,3 +97,29 @@ calibradas para máquinas com 32 GB.
 5. **Zero-copy (`VICTORY_INPLACE`):** é a correção estrutural. Hoje cobre só
    memória privada comprometida inteira, porque o pool de páginas é
    `SEC_RESERVE`. Depende do probe na RX 6600.
+
+---
+
+## Implementado (branch perf/list-reuse-fix)
+
+Cada mudança tem uma variável de ambiente para desligá-la. O perfil
+`legacy-memory` de `scripts/play-max-perf-exp.ps1` desliga todas de uma vez.
+
+| Commit | Item | Desliga com | Linha de log |
+|---|---|---|---|
+| 0b29a99 | 1. Staging de texturas devolve memória depois do upload | `VICTORY_STAGING_RELEASE=0` | `staging buffers of unchanged textures that gave their memory back` |
+| 62d7e1a | 2. Cópias de buffers ociosas liberadas | `VICTORY_BUFFER_SWEEP=0` | `copies of title buffers let go as idle` |
+| 4d09980 | 3. Janelas de memória liberada pelo título; slots anulados | `VICTORY_FREED_WINDOWS=0` | `windows over memory the title freed` |
+| f332e9a | 4. Snapshots, cópias exatas e blocos de staging ∝ RAM | (sem variável) | `snapshot buffers kept`, `memory in blocks` |
+| c074530 | 5. In-place: heaps liberados antes do VirtualFree do título | `VICTORY_INPLACE` (desligado por padrão) | `the title's VirtualFree failed`, linha do in-place |
+
+### Sequência de teste sugerida (mesma cena, ~180 s cada)
+```powershell
+.\scripts\play-max-perf-exp.ps1 -Exe $exe -Profile legacy-memory
+.\scripts\play-max-perf-exp.ps1 -Exe $exe -Profile baseline
+.\scripts\play-max-perf-exp.ps1 -Exe $exe -Profile inplace-probe
+.\scripts\play-max-perf-exp.ps1 -Exe $exe -Profile inplace1   # só se o probe aceitar
+```
+Comparar entre `legacy-memory` e `baseline`: pico de memória privada,
+margem de commit, `host copies of title memory`, `staging of textures`, FPS e
+artefatos visuais.
