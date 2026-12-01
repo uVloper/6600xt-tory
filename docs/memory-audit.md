@@ -124,3 +124,12 @@ Cada mudança tem uma variável de ambiente para desligá-la. O perfil
 Comparar entre `legacy-memory` e `baseline`: pico de memória privada,
 margem de commit, `host copies of title memory`, `staging of textures`, FPS e
 artefatos visuais.
+
+## Portes de outros forks (GPLv3)
+
+| Commit | Origem | Mudança | Desliga/liga |
+|---|---|---|---|
+| 14f7109 | Diagnóstico do TaynanGT/Vice-Tay d7dd084 (#1520) | Admissão também pelo orçamento non-local do DXGI (RAM que a GPU pode usar, ~metade da RAM) | `VICTORY_SHARED_GUARD=0` desliga |
+| 4258711 | arnoudstorm/VIctory-cycle-vi 01cfad5 | Lista que fica sem memória no `Close` sai da submissão | `VICTORY_SKIP_BROKEN_LISTS=1` (ligado em `play-max-perf.ps1`) |
+| ba905b1 | jzvgrow-dot/Victory-4080Super 0573268 | Memória GPU-somente-leitura sai das escritas declaradas (sem snapshot/copy-back) | `VICTORY_GPURO_SPLIT=1` (perfil `gpuro`) |
+| — | XaviFortes/VIctory-RDNA 4e3a4d2 | Cópias de descritores em lote (+55% FPS relatado) | Não portado: 16 conflitos com recursos desta árvore (tabela de strides, slots nulos); precisa de compilação para portar com segurança |
