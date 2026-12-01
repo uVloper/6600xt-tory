@@ -326,6 +326,21 @@ pub(crate) fn trim_idle_lists(emergency: bool) {
     }
 }
 
+/// Drops every idle host list now, outside the pool's lock; returns how
+/// many (`host::list_memory_probe`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn drop_idle_lists() -> u64 {
+    let gone = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        idle.1 = 0;
+        std::mem::take(&mut idle.0)
+    };
+    let n = gone.len() as u64;
+    drop(gone);
+    LISTS_LET_GO[2].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    n
+}
+
 #[cfg(all(test, windows))]
 #[test]
 fn idle_list_pool_is_not_bounded_by_commit_pressure() {

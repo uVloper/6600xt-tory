@@ -150,6 +150,14 @@ impl CountedAllocations for ID3D12Device {
     }
 }
 
+/// For the memory line (`VICTORY_D3D12_HEAP_LIVE=1` or `_STATS`): what is
+/// alive of what the counted paths made, by heap type and pool. Empty when
+/// not counted.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn live_line() -> Option<String> {
+    telemetry::enabled().then(telemetry::live_line)
+}
+
 /// Marks shared buffers created for loose title-memory windows.
 pub(crate) fn shadow_window<T>(make: impl FnOnce() -> T) -> T {
     #[cfg(feature = "diagnostics")]
@@ -232,7 +240,9 @@ mod telemetry {
         static RUNNING: OnceLock<bool> = OnceLock::new();
         *RUNNING.get_or_init(|| {
             let Some(path) = std::env::var_os("VICTORY_D3D12_HEAP_STATS") else {
-                return false;
+                // `VICTORY_D3D12_HEAP_LIVE=1`: counted for the memory line
+                // ([`super::live_line`]) without the CSV.
+                return std::env::var_os("VICTORY_D3D12_HEAP_LIVE").is_some_and(|v| v == "1");
             };
             let Ok(file) = std::fs::File::create(path) else {
                 tracing::warn!("could not open D3D12 heap statistics CSV");
@@ -298,6 +308,30 @@ mod telemetry {
             file.flush()?;
             std::thread::sleep(Duration::from_millis(250));
         }
+    }
+
+    /// Live resources and heaps made through the counted paths, by heap
+    /// type and memory pool, in MB, for the memory line.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn live_line() -> String {
+        let mut parts = Vec::new();
+        for (kind, heap_type) in TYPES.iter().enumerate() {
+            for (pool, pool_name) in POOLS.iter().enumerate() {
+                let (mut n, mut bytes) = (0u64, 0u64);
+                for api in 0..2 {
+                    for by_source in &ROWS[api][kind][pool] {
+                        for row in by_source {
+                            n += row.live.load(Ordering::Relaxed);
+                            bytes += row.bytes_live.load(Ordering::Relaxed);
+                        }
+                    }
+                }
+                if n != 0 {
+                    parts.push(format!("{heap_type} {pool_name}: {n} alive {} MB", bytes >> 20));
+                }
+            }
+        }
+        parts.join("; ")
     }
 
     #[allow(clippy::too_many_arguments)]

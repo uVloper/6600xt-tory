@@ -472,11 +472,48 @@ fn sweep() {
     if emergency || crate::residency::pressured() || crate::residency::critical_commit() {
         trim_spare_chunks();
     }
+    #[cfg(feature = "diagnostics")]
+    list_memory_probe();
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+}
+
+/// `VICTORY_LIST_MEMORY_PROBE=1` (diagnostics): at 60, 120 and 180 s, every
+/// idle host list is dropped at once and the process's private bytes and
+/// the card's share of the PC's memory are read before and after: what an
+/// idle list (its two allocators and lists, and their command memory) holds.
+/// The lists are made again as the title needs them.
+#[cfg(feature = "diagnostics")]
+fn list_memory_probe() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LIST_MEMORY_PROBE").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
+    static DONE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let since = STARTED.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    let done = DONE.load(Ordering::Relaxed);
+    if done >= 3 || since < 60 * u64::from(done + 1) {
+        return;
+    }
+    DONE.store(done + 1, Ordering::Relaxed);
+    let shared = || host().and_then(|h| h.video_memory()).map_or(0, |m| m[3]);
+    let (before, shared_before) = (crate::copystat::process_memory().1, shared());
+    let dropped = crate::list::drop_idle_lists();
+    let (after, shared_after) = (crate::copystat::process_memory().1, shared());
+    let mb = |a: u64, b: u64| (a as i64 - b as i64) as f64 / (1 << 20) as f64;
+    tracing::info!(
+        dropped,
+        private_fell_mb = mb(before, after),
+        shared_fell_mb = mb(shared_before, shared_after),
+        per_list_mb = if dropped == 0 { 0.0 } else { mb(before, after) / dropped as f64 },
+        lists_made = LISTS[0].load(Ordering::Relaxed),
+        preludes_made = LISTS[1].load(Ordering::Relaxed),
+        "idle host lists dropped to measure what they hold (VICTORY_LIST_MEMORY_PROBE)"
+    );
 }
 
 /// The number of the newest submission begun, and of the newest of which all

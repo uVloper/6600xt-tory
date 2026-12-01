@@ -753,6 +753,12 @@ fn log_memory() {
             WALKING.store(false, Relaxed);
         }
     }
+    if let Some(live) = crate::heap_accounting::live_line() {
+        tracing::info!(
+            "memory, D3D12 objects we made that are alive, by heap type and pool (VICTORY_D3D12_HEAP_LIVE; \
+             UPLOAD and CUSTOM L0 are write-combined or write-back PC memory the card shares): {live}"
+        );
+    }
     let kept = crate::pipeline::kept();
     tracing::info!(
         "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
