@@ -1,87 +1,99 @@
-# littlethings-build
+## Diagnóstico prioritário — 01/12/2026
 
-An experimental compatibility layer for running a **user-provided** Xbox Series S dump of GTA VI on Windows with DirectX 12. This repository contains the VIctory source code and tweaks targeting the Radeon RX 6600 (RDNA 2, 8 GB). It is based on the build by **cgbj** and is a working fork of [codec_d--cool_fox](https://git.gtahub.st/github/codec-d--cool_fox).
+### Hardware validado
 
-This repository does not distribute the game itself, game executables, extracted shader caches, or game DLLs. Any game files used for testing must remain outside the repository and be supplied by the user.
+AMD RX 6600 XT, RDNA2, 8 GB de VRAM e 16 GB de RAM.
 
-## Current status
+### Zero-copy: compatibilidade comprovada
 
-The project builds in Release mode and can render scenes, but **it is not stable and does not render all graphics correctly yet**. In local tests on an RX 6600, `DXGI_ERROR_DEVICE_HUNG` occurred and the 3D scene ran at around 2–3 FPS. A test after the fence check reached the 115-second timeout without an observed device removal, but this does not prove that TDR has been eliminated.
+O inplace-probe confirmou:
 
-Measured peak private memory was **18.8 GB**; the 10–16 GB target has not yet been reached. This build should not be considered playable or ready for regular gameplay.
+- ID3D12Device3 e ID3D12Device13 disponíveis.
+- OpenExistingHeapFromAddress: OK.
+- OpenExistingHeapFromAddress1: OK.
+- OpenExistingHeapFromFileMapping com SEC_COMMIT: OK.
+- SEC_RESERVE: recusado, 0x80070057.
+- Leitura e escrita direta pela GPU: OK.
+- CPU consegue observar os dados escritos pela GPU.
+- Write-watch não detectou nenhuma das 16 páginas escritas pela GPU no teste de cópia.
+- Alinhamento: 65536 bytes.
 
-## Changes in this tree
+Microbenchmark de 64 MB:
 
-- **VRAM:** limits empty DX12 heaps according to the current budget reported by `IDXGIAdapter3::QueryVideoMemoryInfo`; discards idle texture copies under memory pressure; and makes the texture floor respect the budget on GPUs with up to 8 GB of VRAM.
-- **RAM and uploads:** lowers the per-frame staging cap for a local budget of up to 8 GB. VIctory's existing upload pools and idle-buffer cleanup are retained. These are admission and retention limits, not a hard cap on total process memory.
-- **Fences and resources:** keeps GPU-used commands and objects alive until submissions complete. Synchronous waits confirm the effective fence value and abort copy-back or reuse if a failure or device removal occurs.
-- **Shaders:** splits stage outputs with incompatible interpolations into valid DXIL lines; mesh shaders exceeding the output limit are rejected instead of being passed to the driver.
-- **PSOs and DXIL:** the project already includes a persistent shader cache and pipeline library, with worker threads to pre-warm PSOs. Changes in this tree preserve that path.
-- **RX 6600 profile:** the launch script uses conservative submission, disables unvalidated ray-tracing/RTGI paths, and enforces a timeout while writing local logs.
+| Operação | Tempo |
+|---|---:|
+| Abertura de memória privada | 27,1 ms |
+| Abertura de seção comprometida | 9,1 ms |
+| Transferência GPU in-place | 10,2–10,3 ms |
+| Transferência convencional | 10,3 ms |
 
-Known visual limitations remain: some draws without a valid PSO are discarded, one mesh shader still lacks a supported translation, and lighting may appear too dark. The script does not modify the dump files.
+A compatibilidade foi comprovada, mas o ganho de FPS durante o gameplay ainda não foi validado.
 
-## Requirements
+### Crash confirmado em Shadow::writing
 
-- 64-bit Windows 10/11 and a DirectX 12-capable GPU. Tested profile: AMD Radeon RX 6600 with 8 GB of VRAM.
-- Rust 1.98.1 with the `x86_64-pc-windows-msvc` target (pinned in `rust-toolchain.toml`).
-- Visual Studio 2022 Build Tools with the MSVC compiler and Windows 10/11 SDK. **This project builds with Cargo/Rust; there is no CMake project or Visual Studio solution in this tree.**
-- Gaming Services and XGameRuntime available on the system; the Visual C++ Redistributable may also be required.
-- The x64 versions of `dxcompiler.dll` and `dxil.dll` alongside the final `victory.exe`.
-- Your own dump, stored outside the repository, containing `game_scarlett_master.exe`. The user is responsible for the ownership and use of their game files.
+```text
+memory allocation of 5948844 bytes failed
+Exit code: 0xC0000409
 
-## Build (Release)
-
-Open PowerShell in the repository root:
-
-```powershell
-rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
-cargo build --release --locked -p victory
+Shadow::writing — shadow.rs:3148
+Host::submit — host.rs:5773
+Host::send_late — host.rs:5297
+Host::execute_parts — host.rs:5291
+queue::behind — behind.rs:565
+Lane::step — behind.rs:368
 ```
 
-The executable is created at `target\release\victory.exe`. Copy the x64 DLLs from the Windows SDK into the same directory (adjust the SDK version if needed):
+Resultados confirmados nos arquivos stderr.log, memory.csv e result.json:
+
+- Duração: 136,83 segundos.
+- Pico de memória privada: 18,00 GiB.
+- Margem mínima de commit: 5,43 MiB.
+- 292,2 MB comparados por frame em 467 intervalos.
+- 229,2 MB de snapshots por frame.
+- 254,5 MB em cópias de pelo menos 1 MiB.
+
+O backtrace identifica a alocação fatal, mas não comprova que Shadow::writing seja responsável por todo o crescimento de memória.
+
+### Prioridades obrigatórias para a próxima IA
+
+1. Corrigir a alocação fatal em Shadow::writing com alocações falíveis, reutilização e recuperação segura de memória.
+
+2. Investigar uma arquitetura de page pool compatível com zero-copy. O driver aceita SEC_COMMIT, mas recusa SEC_RESERVE. Considerar seções comprometidas segmentadas sob demanda, evitando comprometer todo o pool indiscriminadamente.
+
+3. Garantir coerência CPU/GPU sem depender do write-watch para detectar escritas da GPU.
+
+4. Corrigir o tempo de vida dos heaps in-place, sincronização por fences e operações VirtualFree. Nunca liberar páginas enquanto a GPU estiver utilizando seus recursos.
+
+5. Eliminar estruturalmente snapshots e cópias redundantes.
+
+6. Reduzir o overhead de preparação de comandos, inspeção de descriptor heaps e readbacks bloqueantes.
+
+7. Investigar VICTORY_CARD_BUFFERS_MIN_MB e melhorar a política de admissão de buffers na VRAM.
+
+8. Preservar a correção de reutilização das command lists.
+
+9. Investigar DEVICE_RESET e pipelines host ausentes.
+
+### Restrições
+
+- Não modificar configurações do Windows.
+- Não aumentar o pagefile.
+- Não reduzir resolução ou qualidade gráfica.
+- Não utilizar frame generation para mascarar desempenho.
+- Não ignorar snapshots necessários à coerência.
+- Não declarar melhorias sem benchmarks.
+- Priorizar mudanças arquiteturais no código-fonte do VIctory.
+
+### Próximo teste
 
 ```powershell
-$sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory |
-  Where-Object { (Test-Path (Join-Path $_.FullName 'x64\dxcompiler.dll')) -and (Test-Path (Join-Path $_.FullName 'x64\dxil.dll')) } |
-  Sort-Object Name -Descending | Select-Object -First 1
-if (-not $sdk) { throw 'x64 DXC/DXIL not found in the Windows SDK.' }
-Copy-Item (Join-Path $sdk.FullName 'x64\dxcompiler.dll') .\target\release\
-Copy-Item (Join-Path $sdk.FullName 'x64\dxil.dll') .\target\release\
+.\scripts\play-max-perf-exp.ps1 -Exe $exe -Profile inplace1
 ```
 
-## Run with a timeout
+O perfil é experimental. O probe comprovou compatibilidade do hardware, mas não garante estabilidade do compartilhamento durante o gameplay.
 
-Keep your dump directory **outside the repository checkout**. Example:
+### Objetivo final
 
-```powershell
-.\scripts\run-rx6600.ps1 -GameDir 'C:\path\to\your\dump' -TimeoutSeconds 300
-```
+Melhorar significativamente o FPS real, reduzir o consumo de memória e eliminar crashes, desenvolvendo uma arquitetura mais eficiente para o VIctory.
 
-You can also use:
-
-```powershell
-.\Play-VIctory.cmd "C:\path\to\your\dump"
-```
-
-The script writes logs and a result file to `%LOCALAPPDATA%\VIctory\logs\rx6600`, uses the cache at `%LOCALAPPDATA%\VIctory\cache-rx6600`, and terminates only the process it launched when the timeout is reached.
-
-To launch directly, without the profile or timeout:
-
-```powershell
-.\target\release\victory.exe run 'C:\path\to\your\dump\game_scarlett_master.exe' --console series-s --execute
-```
-
-## Verification and provenance
-
-The following command tests the updated VRAM limit:
-
-```powershell
-cargo test --release --locked -p victory-gpu --lib small_card_texture_floor_still_leaves_budget_for_targets
-```
-
-An earlier Release test of `victory-shader` passed 282 tests; an audit of newly generated DXIL validated 1,960 entries. These results do not replace in-game stability testing.
-
-The architecture is documented in `docs/architecture.md`, and the asset policy is described in `docs/asset-policy.md`. See [LICENSE](LICENSE) for the project's GPL-3.0-or-later license and [NOTICE.md](NOTICE.md) for its scope, the BCPack asset exception, and third-party licensing guidance.
-
-This project is independent and is not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, or Microsoft. All trademarks belong to their respective owners.
+Consultar também docs/memory-audit.md e docs/memory-windows.md.
