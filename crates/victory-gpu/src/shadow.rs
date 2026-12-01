@@ -5064,6 +5064,88 @@ fn let_go_idle_buffers() {
     }
 }
 
+/// Host buffers of windows over title memory the title freed, as raw COM
+/// pointers: the slots that still show them are made null at the next
+/// round of the heaps' records (`descriptor::sync_heaps`), which lets go of
+/// the buffers. Each is held here until then, so that its address cannot be
+/// another buffer's when the slots are looked through. Taken there.
+static FREED_WINDOWS: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
+/// Whether windows over title memory the title frees are let go, and the
+/// slots that show them made null (on by default; `VICTORY_FREED_WINDOWS=0`:
+/// they stand while a slot shows them, as before). On the console such a
+/// slot reads memory that is not the title's any more: what lies there next
+/// or a fault. Here it read our copy of the old bytes, and the copy stood
+/// for as long as the slot was not written again.
+fn freed_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FREED_WINDOWS").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: windows let go because the title freed their memory,
+/// their bytes, and slots made null for them.
+pub(crate) static FREED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The title is about to free `[at, at + len)` of its own memory, or with
+/// no length the whole allocation at `at`: the windows that lie wholly in
+/// it go from the table (a later ask makes one anew, of whatever is there
+/// then), and their buffers wait for the slots that show them
+/// ([`take_freed_windows`]).
+pub(crate) fn title_freed(at: u64, len: u64) {
+    if !freed_windows() {
+        return;
+    }
+    let end = if len != 0 { at.saturating_add(len) } else { allocation_end(at) };
+    if end <= at {
+        return;
+    }
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .range((at, 0)..(end, 0))
+            .filter(|(key, s)| key.0 + key.1 <= end && s.place.is_none())
+            .map(|(key, _)| *key)
+            .collect();
+        let gone: Vec<Arc<Shadow>> = keys.into_iter().filter_map(|key| map.remove(&key)).collect();
+        if !gone.is_empty() && sticky_windows() {
+            STICKY.write().unwrap_or_else(|e| e.into_inner()).retain(|_, key| map.contains_key(key));
+        }
+        gone
+    };
+    if gone.is_empty() {
+        return;
+    }
+    FREED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).extend(gone.iter().map(|s| s.buffer.clone()));
+    FREED[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
+    FREED[1].fetch_add(gone.iter().map(|s| s.len).sum::<u64>(), Ordering::Relaxed);
+    for shadow in gone {
+        // Lists and submissions that hold it keep it until they are done.
+        crate::host::retire(shadow);
+    }
+}
+
+/// The end of the allocation that begins at `at` (the title frees a whole
+/// one with no length); `at` if none does.
+fn allocation_end(at: u64) -> u64 {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut end = at;
+    loop {
+        // SAFETY: a query of our own address space into a sized structure.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let got = unsafe { VirtualQuery(end as *const std::ffi::c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 || info.AllocationBase as u64 != at || info.RegionSize == 0 {
+            return end;
+        }
+        end = info.BaseAddress as u64 + info.RegionSize as u64;
+    }
+}
+
+/// The buffers of windows let go by [`title_freed`] since the last call,
+/// held by the caller until it has looked through the slots.
+pub(crate) fn take_freed_windows() -> Vec<ID3D12Resource> {
+    std::mem::take(&mut *FREED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// The least time a title buffer's copy stands unasked before it goes: a
 /// copy is the whole buffer copied again, so longer than windows wait.
 const IDLE_BUFFER_MS: u64 = 10_000;

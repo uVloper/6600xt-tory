@@ -308,6 +308,26 @@ pub(crate) fn sync_heaps() {
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    // Windows over memory the title freed: the slots that show them read
+    // nothing from here on, and the buffers go with them.
+    let held = crate::shadow::take_freed_windows();
+    if !held.is_empty() {
+        use windows::core::Interface;
+        let dead: std::collections::HashSet<usize> = held.iter().map(|b| b.as_raw() as usize).collect();
+        let mut nulled = 0;
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: registered heaps are live (removed when dropped).
+            let heap = unsafe { &*(at as *const Heap) };
+            if let Some(Some(host)) = heap.host.get() {
+                nulled += host.null_shown(&dead);
+            }
+        }
+        crate::shadow::FREED[2].fetch_add(nulled, Relaxed);
+        // A running submission may still read them.
+        for buffer in held {
+            crate::host::retire_resource(buffer);
+        }
+    }
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };

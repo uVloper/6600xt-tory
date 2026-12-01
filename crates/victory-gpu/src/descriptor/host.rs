@@ -2965,6 +2965,36 @@ impl HostHeap {
         }
     }
 
+    /// Makes null every title slot whose host resource is one of `dead`
+    /// (raw COM pointers of windows over title memory the title freed), as
+    /// a slot whose view's resource the title released is made null
+    /// ([`HostHeap::mirror`]). The slot's record is forgotten too, so a
+    /// later write of the same record makes the slot again. Returns how
+    /// many. Called by `super::sync_heaps`, where slots are made.
+    pub(crate) fn null_shown(&self, dead: &std::collections::HashSet<usize>) -> u64 {
+        if self.sampler || dead.is_empty() {
+            return 0;
+        }
+        let mut n = 0;
+        for index in 0..self.count.min(self.kept.len() as u32) {
+            let shown = self.shown_raw(index).map(|raw| raw as usize);
+            if !shown.is_some_and(|raw| dead.contains(&raw)) {
+                continue;
+            }
+            let _held = self.made.lock(index);
+            // Asked again under the slot's lock: a draw may have made it anew.
+            if !self.shown_raw(index).is_some_and(|raw| dead.contains(&(raw as usize))) {
+                continue;
+            }
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+            self.make_null(index);
+            let _ = self.note_buffer(index, None, false);
+            n += 1;
+        }
+        n
+    }
+
     /// The raw COM pointer of the host resource slot `index` views, without
     /// taking a reference ([`HostHeap::kept_in`] clones). Compared only;
     /// never dereferenced by the caller.
