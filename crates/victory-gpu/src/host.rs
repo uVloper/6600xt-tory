@@ -1201,6 +1201,21 @@ mod tests {
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
+/// `VICTORY_SKIP_BROKEN_LISTS=1` (off unless set; ported from
+/// arnoudstorm/VIctory-cycle-vi 01cfad5, GPLv3, from its laptop fork
+/// 0e6e5eab): a host list whose `Close` fails with `E_OUTOFMEMORY` is left
+/// out of its submission instead of ending the run. On a 16 GB laptop runs
+/// ended this way once memory was short, as on the RX 6600's 16 GB PC on
+/// 01/12. What the list drew is missing for that frame, and the resource
+/// states it would have left are assumed all the same.
+fn skip_broken_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_BROKEN_LISTS").is_some_and(|v| v == "1"))
+}
+
+/// Host lists left out of their submission by [`skip_broken_lists`].
+pub(crate) static BROKEN_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
@@ -1251,6 +1266,9 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// Its `Close` failed for lack of memory ([`skip_broken_lists`]): what
+    /// it recorded is not sent, until the list is reset.
+    broken: std::sync::atomic::AtomicBool,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -4213,6 +4231,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
+                broken: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -5775,7 +5794,11 @@ impl Host {
             if let Some(prelude) = list.prelude() {
                 lists.push(Some(prelude));
             }
-            lists.push(list.list.cast().ok());
+            // A list whose close ran out of memory is not sent
+            // ([`skip_broken_lists`]); its prelude still runs.
+            if !list.broken.load(Ordering::Acquire) {
+                lists.push(list.list.cast().ok());
+            }
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -6434,6 +6457,19 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY && skip_broken_lists() {
+                // The driver ran out of command memory while the list was
+                // recorded: closed, but it must not run. Its work is lost
+                // for this submission and the run goes on; the sweep is
+                // asked to give memory back at once.
+                crate::residency::allocation_error(&e);
+                self.broken.store(true, Ordering::Release);
+                let n = BROKEN_LISTS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::warn!(error = %e, skipped = n, "a host command list ran out of memory while recorded: not sent (VICTORY_SKIP_BROKEN_LISTS)");
+                }
+                return;
+            }
             if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
                 crate::residency::allocation_error(&e);
                 fail(format_args!("D3D12 ran out of memory when recording a host command list ({e})"));
@@ -6472,6 +6508,7 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        self.broken.store(false, Ordering::Release);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
