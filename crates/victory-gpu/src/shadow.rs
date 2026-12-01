@@ -5105,7 +5105,9 @@ pub(crate) fn title_freed(at: u64, len: u64) {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<(u64, u64)> = map
             .range((at, 0)..(end, 0))
-            .filter(|(key, s)| key.0 + key.1 <= end && s.place.is_none())
+            // In place too: its heap stands over the title's pages, and
+            // the title cannot free them while it does (`crate::inplace`).
+            .filter(|(key, _)| key.0 + key.1 <= end)
             .map(|(key, _)| *key)
             .collect();
         let gone: Vec<Arc<Shadow>> = keys.into_iter().filter_map(|key| map.remove(&key)).collect();
@@ -5114,6 +5116,12 @@ pub(crate) fn title_freed(at: u64, len: u64) {
         }
         gone
     };
+    // Title buffers in place over the memory: out of the table too (no slot
+    // nulling for them; a title frees a buffer's memory after the buffer).
+    let placed = in_place_let_go(at, end - at);
+    if placed != 0 {
+        FREED[0].fetch_add(placed, Ordering::Relaxed);
+    }
     if gone.is_empty() {
         return;
     }

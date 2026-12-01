@@ -2115,7 +2115,19 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let freed = unsafe { VirtualFree(address, size, kind) };
+    if freed == 0 {
+        // With title memory in place (`VICTORY_INPLACE`) a heap opened over
+        // these pages makes the call fail until the last list and slot that
+        // hold it let go: said, so that a run tells whether it happens.
+        static FAILED: AtomicU64 = AtomicU64::new(0);
+        let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(n, at = format_args!("{address:p}"), size, kind = format_args!("{kind:#x}"), %error, "the title's VirtualFree failed");
+        }
+    }
+    freed
 }
 
 pub(crate) fn module() -> HleModule {
