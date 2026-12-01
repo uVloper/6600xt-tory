@@ -1485,6 +1485,23 @@ pub(crate) fn trim_idle_snapshots() {
     }
 }
 
+/// Snapshot bytes given back in this second and the one before, by second.
+static RECENT: Mutex<(u64, usize, usize)> = Mutex::new((0, 0, 0));
+
+/// Notes `bytes` given back now; returns the larger of this second's and
+/// the last one's.
+fn recent_snapshots(bytes: usize) -> usize {
+    let second = crate::host::coarse_ms() / 1000;
+    let mut r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    // (second, the last second's bytes, this second's bytes)
+    let (at, _, now) = *r;
+    if at != second {
+        *r = (second, if at + 1 == second { now } else { 0 }, 0);
+    }
+    r.2 += bytes;
+    r.1.max(r.2)
+}
+
 /// Returns a snapshot to the pool: at most [`snapshots_kept`] kept, the
 /// largest, and of those the largest one and the next ones up to the budget
 /// in committed bytes.
@@ -1492,14 +1509,23 @@ fn give_back(v: Snapshot) {
     const KEPT: usize = 512 << 20;
     let adaptive = adaptive_snapshots();
     // Sample before taking the pool lock, and do not retain a fresh idle
-    // allocation while the system is at its critical commit threshold.
-    if adaptive && crate::residency::critical_commit() {
+    // allocation while the system's commit is short. (Snapshots are the
+    // process's own memory: the card's share of the PC's memory is not
+    // theirs to give back.)
+    if adaptive && crate::residency::commit_short() {
         trim_idle_snapshots();
         return;
     }
-    // 1/64 of the PC's memory (256 MiB on 16 GB), at most `KEPT`.
+    // 1/64 of the PC's memory (256 MiB on 16 GB), at most `KEPT`; and not
+    // under what snapshots were given back in the last second or the one
+    // before (about a frame's or two at these rates), up to 1/16 of the PC's
+    // memory: below that every frame's snapshots were reserved and committed
+    // anew (58 GB in 152 s, 01/12).
     let share = crate::residency::ram_share(64, 64 << 20, KEPT as u64) as usize;
-    let budget = if adaptive && crate::residency::pressured() { share.min(128 << 20) } else { share };
+    let recent = recent_snapshots(v.committed());
+    let most = crate::residency::ram_share(16, 128 << 20, 1 << 30) as usize;
+    let floor = recent.min(most);
+    let budget = if adaptive && crate::residency::pressured() { share.min(128 << 20) } else { share }.max(floor);
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     if ordered_snapshots() {
         let at = pool.partition_point(|old| old.capacity() >= v.capacity());

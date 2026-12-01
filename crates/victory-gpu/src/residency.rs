@@ -99,12 +99,28 @@ fn update_commit(status: &MEMORYSTATUSEX) -> u64 {
         (available <= 4 * GIB, available <= 1536 * MIB)
     };
     // The card's share of the PC's memory runs out on its own, with commit
-    // left: what is admitted counts the smaller room.
-    let available = available.min(update_shared());
+    // left. Kept apart from commit: only what lives in that share (upload,
+    // shared and staging buffers) is admitted by its room
+    // ([`shared_room`]). Folded into commit (14f7109), a share 700 MB short
+    // of its budget read as commit under 1.5 GiB: `critical_commit` stood
+    // for the whole 01/12 GPURO run, the snapshot pool was emptied at every
+    // return (58 GB committed again in 152 s), windows idle 250 ms were let
+    // go and texture prefetch was held to 16 MiB a frame.
+    SHARED_ROOM.store(update_shared(), Ordering::Relaxed);
     AVAILABLE_COMMIT.store(available, Ordering::Relaxed);
     ABOVE_SOFT.store(soft || SHARED_SOFT.load(Ordering::Relaxed), Ordering::Relaxed);
-    ABOVE_HARD.store(hard || SHARED_HARD.load(Ordering::Relaxed), Ordering::Relaxed);
+    ABOVE_HARD.store(hard, Ordering::Relaxed);
     available
+}
+
+/// Room left in the card's share of the PC's memory, as last sampled
+/// (`u64::MAX`: not known or not watched).
+static SHARED_ROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Room for a new buffer in the card's share of the PC's memory: the
+/// smaller of the commit left and that share's room.
+fn shared_room(commit: u64) -> u64 {
+    commit.min(SHARED_ROOM.load(Ordering::Relaxed))
 }
 
 /// Whether the PC's memory the card may use (DXGI's non-local segment) is
@@ -205,8 +221,9 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    let available = sample_commit(now);
-    (bake || !ABOVE_HARD.load(Ordering::Relaxed)) && has_upload_reserve(available, bake)
+    let available = shared_room(sample_commit(now));
+    (bake || !(ABOVE_HARD.load(Ordering::Relaxed) || SHARED_HARD.load(Ordering::Relaxed)))
+        && has_upload_reserve(available, bake)
 }
 
 /// Whether the staging allocator may commit a brand-new OS upload buffer
@@ -217,8 +234,9 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    let available = sample_commit(now);
-    (bake || !ABOVE_HARD.load(Ordering::Relaxed)) && has_growth_reserve(available, bake)
+    let available = shared_room(sample_commit(now));
+    (bake || !(ABOVE_HARD.load(Ordering::Relaxed) || SHARED_HARD.load(Ordering::Relaxed)))
+        && has_growth_reserve(available, bake)
 }
 
 /// The PC's physical memory, in bytes (0 if the system does not say).
@@ -297,6 +315,13 @@ pub(crate) fn pressured() -> bool {
 /// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
 /// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
+    commit_short() || SHARED_HARD.load(Ordering::Relaxed)
+}
+
+/// [`critical_commit`] of the system's commit alone: for memory of the
+/// process's own (snapshots, the Rust heap), which the card's share of the
+/// PC's memory does not hold.
+pub(crate) fn commit_short() -> bool {
     let now = crate::host::coarse_ms();
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
         || sample_commit(now) < 1536 * MIB
