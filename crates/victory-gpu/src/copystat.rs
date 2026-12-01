@@ -815,7 +815,8 @@ fn log_memory() {
          {:.0} MB, of them taken again {} (VICTORY_STAGING_RELEASE); copies of title buffers let go as \
          idle: {} {:.0} MB (VICTORY_BUFFER_SWEEP); windows over memory the title freed: {} {:.0} MB, \
          slots made null for them {} (VICTORY_FREED_WINDOWS); snapshots: {} granules of 64 KiB committed \
-         ({:.0} MB), {} commits refused, {} waits for commit",
+         ({:.0} MB), {} commits refused, {} waits for commit; declared GPU writes cut as memory the GPU only \
+         reads: {} {:.0} MB, repeats included (VICTORY_GPURO_SPLIT)",
         windows[0],
         mb(windows[1]),
         stagings[0],
@@ -833,6 +834,8 @@ fn log_memory() {
         mb(crate::shadow::SNAPSHOT_COMMITS[1].load(Relaxed)),
         crate::shadow::SNAPSHOT_COMMITS[2].load(Relaxed),
         crate::shadow::SNAPSHOT_COMMITS[3].load(Relaxed),
+        crate::gpuro::TRIMMED[0].load(Relaxed),
+        mb(crate::gpuro::TRIMMED[1].load(Relaxed)),
     );
     tracing::info!(
         "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \

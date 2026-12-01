@@ -38,6 +38,8 @@ pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
+mod gpuro;
+#[cfg(windows)]
 mod heap_accounting;
 #[cfg(windows)]
 mod host;
@@ -113,6 +115,15 @@ pub fn frame_phase() -> u32 {
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+
+/// The title reserved or committed `[at, at + size)` asking for `protect`
+/// (its own, console bits and all; `crate::gpuro`): with
+/// `VICTORY_GPURO_SPLIT=1`, memory the GPU only reads is cut from the
+/// shaders' declared writes. Nothing without the switch.
+#[cfg(windows)]
+pub fn title_memory_protection(at: usize, size: usize, protect: u32) {
+    gpuro::noted(at, size, protect);
+}
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

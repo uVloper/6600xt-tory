@@ -2704,6 +2704,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::gpuro::forgotten_freed(at, len);
     crate::shadow::title_freed(at as u64, len as u64);
     let mut g = guards();
     let first = at / BLOCK;

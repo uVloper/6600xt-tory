@@ -3237,8 +3237,21 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
-        self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // Only the parts the GPU may write (`crate::gpuro`,
+        // `VICTORY_GPURO_SPLIT`; all of it without the switch). A declaration
+        // all of whose memory the GPU only reads declares nothing.
+        if crate::gpuro::any() {
+            let parts = crate::gpuro::writable(address as usize, len as usize);
+            if parts != [(address as usize, len as usize)] {
+                for (at, n) in parts {
+                    self.written.store(true, Ordering::Relaxed);
+                    list.defer_gpu_write(self, at, n);
+                }
+                return;
+            }
+        }
+        self.written.store(true, Ordering::Relaxed);
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -3253,6 +3266,19 @@ impl Shadow {
     pub(crate) fn writing(&self, address: usize, len: usize) {
         if self.place.is_some() {
             return;
+        }
+        // Of the parts the GPU may write (`crate::gpuro`): every declaration
+        // comes here at submission, those of the views shaders pick by index
+        // too (`crate::picked`), which [`Shadow::gpu_writes`] does not see.
+        // (A part is all writable: it comes back here whole.)
+        if crate::gpuro::any() {
+            let parts = crate::gpuro::writable(address, len);
+            if parts != [(address, len)] {
+                for (at, n) in parts {
+                    self.writing(at, n);
+                }
+                return;
+            }
         }
         let range = (address, address + len);
         // The snapshot's room for the range is committed first, under the

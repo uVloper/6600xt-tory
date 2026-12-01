@@ -122,7 +122,11 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. What it
+            // asks for there stands for that part (`victory_gpu::gpuro`).
+            if !base.is_null() {
+                victory_gpu::title_memory_protection(base as usize, size, asked);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -189,6 +193,9 @@ pub extern "system" fn XMemVirtualAlloc(
         victory_gpu::title_memory_allocated(at as usize, size);
     }
     note_protection(asked, kind, flags, at as usize, size);
+    if !at.is_null() {
+        victory_gpu::title_memory_protection(at as usize, size, asked);
+    }
     at
 }
 
@@ -348,6 +355,9 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
+    // Read-write for both processors whatever was noted there before
+    // (`victory_gpu::gpuro`: XMemAlloc's attributes say nothing of the GPU).
+    victory_gpu::title_memory_protection(block as usize, layout.size(), PAGE_READWRITE);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
