@@ -466,8 +466,10 @@ fn sweep() {
         crate::pool::trim_idle();
         crate::shadow::trim_idle_snapshots();
     }
-    if emergency || crate::residency::pressured() || crate::residency::critical_commit() {
+    if emergency || crate::residency::critical_commit() {
         crate::list::trim_idle_lists(emergency);
+    }
+    if emergency || crate::residency::pressured() || crate::residency::critical_commit() {
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));

@@ -272,11 +272,17 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
 /// Bound the *idle* pool, not live title lists or in-flight submissions.
+/// Soft commit pressure does not shrink the pool: the title takes ~100 lists
+/// a frame, so a pool below that makes lists new every frame (Memory Control
+/// run: 3238 lists created, 311 ms of creation in one sample, peak private
+/// memory unchanged). Only critical commit shrinks it, and to a floor that
+/// still covers a frame's demand.
 #[cfg(windows)]
-fn idle_limit_for(pressure: bool, critical: bool) -> (usize, u64) {
-    if critical { (16, 8 << 20) }
-    else if pressure { (64, 32 << 20) }
-    else { IDLE_MOST }
+const IDLE_CRITICAL: (usize, u64) = (192, 64 << 20);
+
+#[cfg(windows)]
+fn idle_limit_for(_pressure: bool, critical: bool) -> (usize, u64) {
+    if critical { IDLE_CRITICAL } else { IDLE_MOST }
 }
 
 #[cfg(windows)]
@@ -290,7 +296,7 @@ fn idle_limit() -> (usize, u64) {
 /// subsystem's lock. Do not wait for recording threads using IDLE.
 #[cfg(windows)]
 pub(crate) fn trim_idle_lists(emergency: bool) {
-    let (most, budget) = if emergency { (0, 0) } else { idle_limit() };
+    let (most, budget) = if emergency { IDLE_CRITICAL } else { idle_limit() };
     let mut count = 0usize;
     for _ in 0..IDLE_MOST.0 {
         let gone = {
@@ -312,9 +318,9 @@ pub(crate) fn trim_idle_lists(emergency: bool) {
 #[test]
 fn idle_list_limits_shrink_under_commit_pressure() {
     assert_eq!(idle_limit_for(false, false), IDLE_MOST);
-    assert_eq!(idle_limit_for(true, false), (64, 32 << 20));
-    assert_eq!(idle_limit_for(false, true), (16, 8 << 20));
-    assert_eq!(idle_limit_for(true, true), (16, 8 << 20));
+    assert_eq!(idle_limit_for(true, false), IDLE_MOST);
+    assert_eq!(idle_limit_for(false, true), IDLE_CRITICAL);
+    assert_eq!(idle_limit_for(true, true), IDLE_CRITICAL);
 }
 
 /// Whether host lists that have run are used again (on by default;
