@@ -1,276 +1,738 @@
-# V2-20 (02/12/2026) — branch `perf/wc-no-back`
+# VIctory V3 — Proposta de reformulação arquitetural e revisão técnica independente
 
-Sobre `perf/v2-19-handoff`. Porte do `JAXE_WC_NO_BACK`/`JAXE_WC_KEEP_STORES`
-do fork eikkapine/victory-amd: escritas de shaders em memória que o título
-pediu como write-combined ficam na GPU (sem snapshot nem copy-back). Não
-compilado. Detalhes, tabela de diferenças com o fork e como testar:
-`docs/architecture-stage20.md`. Perfil do launcher: `V2-20 - combined + WC
-no-back (test)`; controle: `V2-18 - combined (test)`.
+## 1. Seu papel nesta discussão
 
-Atenção: o fork limita texturas (`JAXE_TEXTURE_MAX`, padrão 1024) e usa
-FSR/frame generation no launcher. Seus números de FPS não são comparáveis
-em qualidade com os deste projeto.
+Atue como um engenheiro de software sênior especializado em:
 
----
+- Arquitetura de emuladores e camadas de compatibilidade.
+- Direct3D 12 e Vulkan.
+- Gerenciamento de memória virtual e física.
+- Arquitetura de GPUs AMD RDNA 2.
+- Tradução de shaders e comandos gráficos.
+- Engenharia de desempenho.
+- Sincronização e coerência entre CPU e GPU.
+- Desenvolvimento de sistemas de baixo nível em Rust e C++.
 
-# Continuidade do projeto — V2-19 (01/12/2026)
+Esta proposta foi desenvolvida em conjunto com outra IA. Sua função não é simplesmente concordar com ela.
 
-**Leia esta seção antes do histórico.** Meta: gameplay real a 30 FPS estáveis na RX 6600 XT (8 GB), Ryzen 5 5500, 16 GB RAM, Windows 11, sem tela preta, draws omitidos ou crashes. Melhorar o VIctory, não adaptar o computador aos problemas dele. Não prometer 30 FPS sem benchmark.
+Quero uma revisão técnica independente, rigorosa, criteriosa e fundamentada. Questione todas as premissas relevantes, identifique erros conceituais, proponha alternativas e considere inclusive arquiteturas radicalmente diferentes.
 
-## Estado do código e validação
+Não seja otimista por conveniência. Não invente benchmarks, capacidades de hardware ou estimativas de desempenho sem fundamentação.
 
-- Base original local: `a5b5b2c151193bf8131b44cae28bb6e8bae3eaa3`; `14eb5a7` na branch `perf/list-reuse-fix` acrescentou somente `docs/architecture-redesign.md`.
-- V2-07–12 compilou em Windows (release: 40,14 s, 15 warnings); V2-13–18 foi executado em dois perfis. V2-19 é experimental: aplicação validada sobre a base reconstruída, mas NÃO compilado nem executado. Não confundir código local, código remoto e resultados de testes. Verificar SHA e `git status` antes de alterar.
-- V2-19 usa heap para snapshots pequenos (até 64 KiB, orçamento de 64 MiB). Os mecanismos de coerência, descritores, renderer, retirement e shared backing de V2 não foram todos validados como caminho de produção.
-- Documentos `docs/architecture-stage*.md` registram as decisões implementadas. Manter `scripts/VIctory-Launcher-structural.ps1` funcional.
-
-## PRIORIDADE ZERO — estudar o fork que rodou em hardware semelhante
-
-O usuário pede expressamente que a próxima IA explore **[eikkapine/victory-amd](https://github.com/eikkapine/victory-amd)**, sobretudo a [release v2026.11.30.8](https://github.com/eikkapine/victory-amd/releases/tag/v2026.11.30.8). O relato menciona Ryzen 5 5500, RX 6600 e 32 GB RAM; nossa máquina-alvo tem RX 6600 XT e 16 GB, portanto não são idênticas. O usuário também executou esse fork no próprio PC. Clone local histórico: `C:\Projetos\victory-amd-rx6600xt`. Procurar `VIctory-comparacao-completa.zip`, `VIctory-AMD-memory-port-logs.zip`, `VIctory-AMD-black-screen.zip` nos arquivos do projeto. Confirmar SHA, release e números diretamente nos logs antes de atribuir ganhos. Não assumir que o fork atingiu 30 FPS ou que tem renderização correta.
-
-Não basta copiar presets. Comparar os dois códigos e a semântica de cada operação: `shadow.rs`, `host.rs`, `resource.rs`, `watch.rs`, `descriptor/host.rs`, `list.rs`, upload, residency e scheduler. O histórico relata ~2,3–2,4 MB de snapshots/frame no fork AMD contra ~234,7 MB no nosso Stage 4, além de ~1 GB direto em recursos GPU. Investigar `VICTORY_WC_NO_BACK`, `VICTORY_WC_KEEP_STORES`, orçamento dinâmico de janelas, reuse de uploads, write-combined, dirty tracking e sincronização. Validar se os ganhos não decorrem de draws omitidos, dados desatualizados ou redução de qualidade. A tentativa anterior de portar memória AMD não resolveu FPS e perdeu o launcher; não repetir cegamente. Verificar licença e atribuição antes de portar código. Priorizar mecanismos estruturais demonstrados pelo fork, com fallback correto e testes de coerência. Estudar também os forks históricos abaixo se contribuírem.
-
-Entregável da investigação: tabela de diferenças por arquivo/função/commit, efeito esperado, evidência nos logs, invariantes, risco e ordem de portabilidade. Implementar primeiro a alteração de maior impacto demonstrável, sem sacrificar a correção gráfica. Não ficar só no relatório.
-
-## Evidência mais recente
-
-| Métrica | V2-12 | V2-18 Combined | V2-18 CPU and snapshots |
-|---|---:|---:|---:|
-| Pico de memória privada | 18,31 GiB | 18,08 GiB | 17,00 GiB |
-| Pico de commit | 39,36 GiB | 39,40 GiB | 39,74 GiB |
-| Snapshots/frame (amostra pesada) | 239,4 MB | 62,9 MB | 238,7 MB |
-| Preparação/frame (amostra pesada) | 214,8 ms | 108 ms | 710,1 ms |
-
-Comparação não controlada: Combined vs CPU, medianas das primeiras 10 amostras pesadas: 4,55 vs 0,85 FPS; preparação 162,8 vs 521,7 ms; readback 53,3 vs 236,5 ms. Mesmo executável, cenas diferentes. Usuário relata gameplay ainda a **1,5 FPS (~667 ms/frame)**. A run CPU de 45min35s passou ~44 minutos no menu por falta de Enter: excluir o menu. Arquivos de referência: `VIctory-launcher-20261201-204505-630-9964ec98.zip` e `VIctory-launcher-20261201-213040-344-6eb4f5ec.zip`. Última amostra pesada CPU: GPU ~7% ocupada (estimativa interna), 625.664 slots de descritores examinados/frame, 123,5 ms de varredura, 152,84 ms de finalização de intervalos, 247,2 ms de integração GPU→CPU, 360,9 ms de etapas de listas. Tempos podem se sobrepor. Pool de snapshots acumulou 12.248 ms de gerenciamento versus 35 ms de contabilização; V2-19 tenta reduzir isso, sem resultado real ainda. Combined é referência provisória, não solução.
-
-## Plano de arquitetura (não confundir plano com implementação)
-
-| Etapa | Trabalho e condição de aceite |
-|---|---|
-| V2-19 | Compilar/testar snapshots pequenos; medir tempo, alocações, bytes vivos e pressão. |
-| V2-20 | Descritores incrementais com geração de heap/slot; invalidação em escrita/cópia/remap/reuse; fallback para mutações não rastreadas. Eliminar scans completos quando comprovadamente seguros; testar aliasing. |
-| V2-21 | Dependências por recurso/intervalo, fences entre filas, aliasing, UAV e indirect. Separar identidade lógica de residência física. |
-| V2-22 | Readback seletivo; manter dados GPU-residentes quando possível, materializar somente em leitura CPU comprovada, preservar ordem e coerência. Comparar com fork AMD. |
-| V2-23 | Backing canônico, memória compartilhada/persistente. Medir duplicação de janelas, orçamento DXGI e write-combined; testar SEC_COMMIT segmentado apenas onde suportado. Não assumir UMA/BAR nem desativar copy-back sem prova. |
-| V2-24 | Gravação imutável e estado por submissão separados. Replay seguro (submit repetido, splits, Reset), retenção de descritores/uploads até todas as fences relevantes, reciclagem de allocators após fence. |
-| Paralelo | Corrigir PSOs ausentes/ExecuteIndirect/draws descartados e streaming de texturas com backpressure. Nenhuma melhora conta se a cena ficar incorreta. |
-
-## Instruções para outra IA
-
-1. Ler `docs/architecture-redesign.md` e `docs/architecture-stage*.md`. Auditar código real e flags; não repetir hipóteses desmentidas pelo histórico. Investigar primeiro o fork AMD e o hot path de `Shadow::copy_back_done`.
-2. A meta exige ~20x de ganho a partir de 1,5 FPS. Não acumular micro-otimizações sem eliminar trabalho. Propor arquitetura de ownership/coerência com invariantes explícitas, testes adversariais e migração progressiva.
-3. Implementar alterações efetivas, preservar launcher e baseline funcional. Trabalhar com autonomia; consolidar entregas úteis, sem pedir aprovação a cada detalhe ou uma run por microalteração. Commit por intervenção lógica, reversível; nunca force-push ou reset de alterações locais do usuário.
-4. Testar aplicação, compilar e executar testes quando o ambiente permitir; declarar exatamente o que foi validado. Manter flags experimentais desativadas por padrão até validação. Não alegar ganhos/compilação inexistentes.
-5. Benchmark controlado na mesma sequência de gameplay (excluir menu), qualidade/resolução/cache/condições iniciais iguais. Registrar FPS mediano e 1% low, frametime p50/p95/p99, preparação CPU, GPU active, espera/readback, privada/commit/VRAM, snapshots/bytes, draws/PSOs descartados, integridade visual e exit code. Meta 33,33 ms/frame sem regressão visual/OOM; testar 10+ min de gameplay quando houver estabilidade.
-6. Worktree atual: `/mnt/c/Projetos/littlethings-bf4350-frame-waits`. Usar Git no WSL; Git Windows não lê o gitdir Linux. Não checkout/pull/reset em worktree suja. Usar clone limpo ou preservar alterações em commit antes de sincronizar. No Windows, `cargo +1.98.1 build --profile diag --locked -p victory --features diagnostics`; `powershell.exe -ExecutionPolicy Bypass -File ".\scripts\VIctory-Launcher-structural.ps1"`. Launcher usa `target\diag\victory.exe`. Exportar ZIP latest run. Usar V2-18 Combined como controle. Não alterar pagefile, Windows, hardware, gráficos, resolução ou usar frame generation.
-7. O histórico abaixo é referência, não instrução de checkout atual. Não publicar dumps, arquivos de jogo, logs privados ou credenciais.
+Sua resposta será enviada à IA responsável pela proposta original para que possamos debater e construir uma arquitetura consensual.
 
 ---
 
-# VIctory RX 6600 — estado e próximos passos
+# 2. Contexto do projeto
 
-Branch: `perf/list-reuse-fix` (último commit de código: `dddb902`).
-Este README é a transferência para quem continuar o trabalho (pessoa ou IA).
-Resultados das execuções anteriores estão no fim, em "Histórico".
+O VIctory é uma camada experimental de compatibilidade para executar aplicações Xbox Series em computadores Windows, utilizando um backend Direct3D 12.
 
-## Linha a seguir: fechar a conta da memória antes de otimizar
+Repositório atualmente utilizado:
 
-Várias rodadas mudaram código com base em hipóteses que os logs depois
-desmentiram (GPURO, memória dos allocators, Windows BAR). Antes de qualquer
-mudança, confirme com um número do log.
+https://github.com/uVloper/6600xt-tory
 
-## Restrição que define tudo
+A versão pública pode estar desatualizada em relação ao working tree local, que contém modificações arquiteturais adicionais.
 
-Máquina: RX 6600 XT (8 GB), Ryzen 5 5500, 16 GB de RAM, Windows 11.
+O projeto é predominantemente desenvolvido em Rust.
 
-- Antes do jogo abrir, o sistema já usa 22–23 GB de commit (limite 40,8 GB)
-  e há 8–10 GB de RAM livre.
-- Durante o jogo: ~18 GB de memória privada, só 3–4 GB dela na RAM (o resto
-  paginado); a RAM que a GPU pode usar fica em ~6,6 de 7,3 GB.
-- A lentidão (preparação 250–640 ms, readback 150–400 ms) acompanha essa
-  pressão. A GPU fica 23–44% ocupada: o gargalo é CPU e paginação.
-  Reduzir memória é o caminho para ganhar FPS.
+Nosso objetivo é executar o GTA VI com estabilidade, integridade gráfica e desempenho aceitável em um computador intermediário.
 
-## Comprovado nos logs
+## Hardware de referência
 
-| Item | Resultado |
-|---|---|
-| Recriação de command lists | Corrigida (580–640 listas no total) |
-| Memória por lista (com prelude) | ~1,8 MB; pool ocioso segura ~500 MB (`list-probe`) |
-| Snapshots com commit sob demanda (`f5dfbf3`) | Crash em `Shadow::writing` sumiu |
-| Shared Guard (`14f7109`) | Primeira versão deixava o estado crítico sempre ligado; corrigido em `053a328` |
-| Allocator trim (`cb6a4c8`) | Funciona (~4.400 allocators trocados), mas não reduziu o write-combined |
-| GPURO (`ba905b1`) | Título não pede memória "GPU só lê" (protecões 0x2004, 0x2404, 0x22004, 0x42404, 0x4, 0x801, 0x1): nada a cortar |
-| Windows BAR | `supported=false` nesta máquina |
-| Janelas auxiliares | 3,3–4,3 GB, quase todas presas a descritores; ~60% pedidas sem comprimento (root views, 4 MiB inteiros) |
+- CPU: AMD Ryzen 5 5500, 6 núcleos e 12 threads.
+- GPU: AMD Radeon RX 6600 XT, 8 GB de VRAM.
+- RAM: 16 GB.
+- Sistema: Windows 11.
+- Armazenamento SSD.
+- Backend gráfico atual: Direct3D 12.
 
-## Pergunta aberta mais importante
+A GPU reportou TiledResourcesTier=4 durante uma consulta ao dispositivo.
 
-O mapa de memória mostra **7,0–7,6 GB write-combined** em todas as execuções,
-em blocos de 64 MB (~45), 32 MB (~80) e 128 MB (6). É a maior categoria.
-Os buffers nossos vivos somam ~5,1 GB (CUSTOM L0 4,3 GB, janelas incluídas;
-UPLOAD 0,8 GB).
+A arquitetura deve ser desenvolvida especificamente considerando essa configuração, e não computadores com 32 ou 64 GB de RAM.
 
-O commit `dddb902` adicionou a linha **`memory map, write-combined by owner`**:
-quanto é mapeamento nosso (upload, shared, card-mapped) e quanto não é,
-por tamanho de alocação.
+## Objetivos finais
 
-**Primeiro passo:** rodar o perfil `baseline` e ler essa linha.
+- 30 FPS estáveis em gameplay real.
+- Integridade gráfica.
+- Ausência de crashes por memória.
+- Compatibilidade com 16 GB de RAM.
+- Utilização eficiente dos 8 GB de VRAM.
+- Não depender de frame generation.
+- Não exigir alterações no Windows, pagefile, TDR ou hardware.
 
-## Decisão a partir dessa linha
-
-1. **Se a maior parte for nossa (shared/CUSTOM):** reduzir as cópias host.
-   - Root views (janelas pedidas sem comprimento, ~2,4 GB): testar
-     `VICTORY_WINDOW_TAILS` com passo de 256 KiB sem a sobreposição vista no
-     `grid1024`.
-   - Janelas presas a descritores: adaptar o `VICTORY_EVICT_SHOWN` do
-     arnoudstorm/VIctory-cycle-vi (anula o slot, recoloca na fila, refaz quando
-     houver memória) para janelas.
-   - Zero-copy: `VICTORY_INPLACE=1` (probe aprovado na RX 6600). O pool de
-     páginas é `SEC_RESERVE`, que o driver recusa; exigiria `SEC_COMMIT`
-     segmentado.
-2. **Se a maior parte não for nossa (driver):** medir código de shaders e
-   pipelines (~19 mil containers, ~2.700 PSOs) e descriptor heaps visíveis à
-   GPU antes de mudar.
-
-## Secundário
-
-- Reduzir o pool de listas ociosas (`IDLE_MOST` em `list.rs`) de 512 para
-  ~150 (economia estimada de ~230 MB).
-- Portar o batching de descritores do XaviFortes/VIctory-RDNA (`4e3a4d2`).
-  A tentativa deu 16 conflitos e foi desfeita; fazer compilando a cada passo.
-
-## Como compilar e testar
-
-No PowerShell:
-
-```powershell
-cd C:\Projetos\littlethings-bf4350-frame-waits   # ou onde estiver o clone
-git checkout perf/list-reuse-fix
-git pull
-cargo build --profile diag -p victory --features diagnostics --locked
-
-$exe = Join-Path $env:USERPROFILE "Downloads\GTA6.Xbox.meudump\game_scarlett_master.exe"
-.\scripts\play-max-perf-exp.ps1 -Exe $exe -Profile baseline
-```
-
-Perfis em `scripts/play-max-perf-exp.ps1` (cada um muda uma variável):
-
-| Perfil | Para quê |
-|---|---|
-| `baseline` | Build completo desta branch |
-| `legacy-memory` | Todas as mudanças de memória desligadas (referência no mesmo build) |
-| `no-trim` | Só o allocator trim desligado |
-| `list-probe` | Mede quanto as listas ociosas seguram (60, 120, 180 s) |
-| `inplace-probe`, `inplace1` | Zero-copy: probe e janelas in-place |
-| `grid1024`, `grid1024-sticky`, `grid256` | Grades finas de janelas |
-| `windows-bar` | Janelas na VRAM mapeada (não suportado nesta máquina) |
-
-Exportar os logs:
-
-```powershell
-$latest = Get-ChildItem "$env:LOCALAPPDATA\VIctory\logs\series-s" -Directory |
-    Sort-Object LastWriteTime -Descending | Select-Object -First 1
-Compress-Archive -Path "$($latest.FullName)\*" -DestinationPath "diagnostics\VIctory-<nome>-logs.zip" -Force
-```
-
-## Método
-
-- Mesma cena, ~180 s por execução; medianas só entre 60 e 180 s.
-- Registrar commit e RAM livre antes de abrir o jogo (primeira linha do
-  `memory.csv`).
-- Rodar `legacy-memory` no mesmo dia como referência.
-- Uma variável por vez.
-- Nenhuma hipótese vira código sem um número do log que a sustente.
-
-## Linhas do log mais úteis
-
-- `memory map (` e `memory map, write-combined by owner`
-- `memory:` (privada, RAM livre, commit restante)
-- `memory, D3D12 objects we made that are alive, by heap type and pool`
-- `memory, what holds it` (janelas presas a descritores, sem comprimento)
-- `memory let go since the start` (staging, buffers, snapshots, GPURO)
-- `memory, windows` (listas criadas/descartadas, allocators trocados)
-- `host memory pressure` (com `shared_budget_mib`, `shared_used_mib`)
-- `idle host lists dropped to measure` (perfil `list-probe`)
-
-## Ambiente de desenvolvimento
-
-- O WSL usado até aqui não tem MSVC: o código foi escrito e checado com
-  `rustfmt`, mas compilado só pelo usuário no Windows.
-- Documentação da sessão: `docs/memory-audit.md`, `docs/memory-windows.md`.
-- Forks usados como referência (todos GPLv3): TaynanGT/Vice-Tay,
-  arnoudstorm/VIctory-cycle-vi, jzvgrow-dot/Victory-4080Super,
-  XaviFortes/VIctory-RDNA, DoubleGhosty/cool_fox, trustno1-coder/VIctory-NVIDIA.
-
-## Restrições
-
-Não alterar Windows, pagefile, hardware, resolução ou qualidade gráfica.
-Não usar frame generation para mascarar desempenho. As cargas dos testes
-anteriores não foram idênticas: não declarar ganhos de FPS sem benchmark
-controlado.
+Reduções opcionais de qualidade gráfica são aceitáveis em perfis específicos, mas não devem mascarar problemas de eficiência da arquitetura.
 
 ---
 
-# Histórico
+# 3. Situação atual
 
-## Resultado — GPURO / Shared Guard (66f6e99)
+Versões anteriores conseguiram chegar ao gameplay, porém com desempenho extremamente baixo.
 
-Execução concluída normalmente em 151,79 segundos.
+Resultados observados em diferentes execuções:
 
-Exit code: 0x00000000.
+- Aproximadamente 1,4 FPS em uma das execuções mais pesadas.
+- Entre 3 e 9 FPS em alguns testes anteriores.
+- FPS superiores em telas leves de carregamento, que não representam gameplay.
+- Crashes por insuficiência de memória.
+- Erros DXGI_ERROR_DEVICE_REMOVED e DEVICE_HUNG.
+- Tela preta temporária no monitor inteiro seguida de encerramento.
+- Picos elevados de memória privada e commit do sistema.
 
-Comparação Snapshot On-demand → GPURO:
+As execuções não são benchmarks perfeitamente equivalentes. Portanto, não trate essas diferenças como comparações controladas.
 
-- FPS mediano sob carga gráfica: 1,4 → 2,3.
-- Último FPS registrado: 0,6 → 6,4.
-- Frametime mediano: 722,6 → 428,6 ms.
-- Preparação mediana: 530,8 → 336 ms.
-- Readback mediano: 395,3 → 157,5 ms.
-- Pico de memória privada: 18,74 → 18,30 GiB.
-- Pico de janelas: 4284 → 3772 MB.
-- Sobreposição máxima: 760 → 332 MB.
-- Command lists criadas: 580.
-- Nenhuma command list descartada pelos três contadores.
-- Nenhuma falha E_OUTOFMEMORY.
-- Nenhuma tentativa de recuperação D3D12.
-- Nenhuma command list quebrada descartada.
-- Nenhuma falha de commit de snapshots.
-- Margem mínima de commit: 278,73 MiB.
+## Últimas medições de memória
 
-IMPORTANTE: todas as 25 amostras apresentaram:
+Com o VIctory fechado:
 
-`declared GPU writes cut as memory the GPU only reads: 0 0 MB (VICTORY_GPURO_SPLIT)`
+- Commit total: 26,57 GiB.
+- Limite de commit: 39,89 GiB.
+- RAM física disponível: 5,98 GiB.
+- Memória privada somada de todos os processos: 19,39 GiB.
+- Pool paginado do kernel: 0,99 GiB.
+- Pool não paginado: 1,11 GiB.
 
-Portanto, não atribuir o ganho ao GPURO. O mecanismo não registrou nenhuma redução de intervalos.
+Durante uma execução recente:
+
+- Memória privada do VIctory: aproximadamente 12,17 GiB.
+- Commit total: aproximadamente 39,88 GiB.
+- Encerramento após aproximadamente 72 segundos.
+- Falha de alocação E_OUTOFMEMORY.
+- Código de encerramento 0x887A0005.
+
+Não confunda commit, working set, memória privada, espaço virtual de GPU e residência física.
+
+A diferença de commit antes e durante a execução também não deve ser automaticamente atribuída exclusivamente à memória privada do VIctory.
+
+## Último crash
+
+Uma solicitação de upload de 429.719.552 bytes, aproximadamente 410 MiB, falhou.
+
+Caminho identificado:
+
+queue::execute
+→ queue::submit_cut
+→ queue::release_held
+→ Host::submit
+→ host::send::take
+→ Host::upload_buffer
+
+A recuperação de memória ociosa foi executada, mas não conseguiu liberar capacidade suficiente.
+
+Outras execuções também apresentaram falhas de criação de:
+
+- Shared buffers.
+- Texturas.
+- Upload buffers.
+- Descriptor heaps.
+- Compilação de shaders.
+
+Isso indica pressão global de memória, mas ainda não temos atribuição quantitativa completa de todas as categorias responsáveis.
+
+---
+
+# 4. Arquitetura existente e intervenções anteriores
+
+O VIctory possui mecanismos que representam a memória do console em recursos host, incluindo estruturas chamadas Shadows.
+
+Uma mesma região pode possuir simultaneamente:
+
+- Memória original do título.
+- Shadows independentes.
+- Buffers de staging.
+- Recursos residentes na GPU.
+- Snapshots.
+- Representações necessárias para submissões em voo.
+
+Nem todas essas representações são redundantes. Algumas são necessárias para conversão, coerência, preservação de versões ou compatibilidade gráfica.
+
+As intervenções anteriores incluíram:
+
+- Compartilhamento físico de memória baseada em Windows sections.
+- Identificação de intervalos físicos.
+- Registro de aliases e gerações.
+- Tentativas de compartilhamento de intervalos menores.
+- Resolução segmentada.
+- Pools de staging.
+- Reutilização de capacidade de upload entre subsistemas.
+- Redução do arredondamento das alocações.
+- Recuperação de memória ociosa.
+- Retirement baseado em conclusão de trabalho.
+- Instrumentação de memória.
+
+## Resultados importantes
+
+Em uma execução:
+
+- 2.178 tentativas de compartilhamento físico.
+- 2.165 falhas de resolução.
+- 2.072 falhas classificadas como lacunas.
+- 93 offsets descontínuos.
+- 10 regiões abertas.
+- 31 MiB compartilhados.
+- Três tentativas de intervalos estreitos, nenhuma bem-sucedida.
+
+A classificação posterior das lacunas mostrou que aproximadamente 42% dos bytes amostrados correspondiam a memória privada comprometida.
+
+Isso significa que ausência de registro físico não equivale necessariamente a memória inválida.
+
+Em outra execução:
+
+- 1.737 empréstimos do pool de staging.
+- Aproximadamente 14,52 MiB acumulados emprestados.
+- Redução da capacidade de staging de 704 para 192 MiB.
+- Crescimento da memória privada de aproximadamente 4,29 GiB em 14 segundos.
+
+Após retirement mais preciso:
+
+- Aproximadamente 35 mil peças de staging devolvidas.
+- Cerca de 1,78 GiB acumulados devolvidos ao pool.
+- Nenhuma capacidade registrada aguardando retirement nas amostras.
+- Capacidade máxima de staging de 320 MiB.
+- Capacidade final de staging de 64 MiB.
+
+Apesar dessas melhorias locais, o consumo global continua crítico e a estabilidade piorou em relação a algumas versões anteriores.
+
+Não consideramos essas otimizações um sucesso global de desempenho.
+
+---
+
+# 5. Proposta arquitetural V3 — Memory First
+
+A proposta atual é preservar a compatibilidade já conquistada e reconstruir os subsistemas de memória e execução por baixo dela.
+
+Não queremos simplesmente adicionar novos caches, registries e mecanismos sobre estruturas já existentes.
+
+Queremos substituir mecanismos ineficientes.
+
+## 5.1. Virtual Memory Manager
+
+Responsável por:
+
+- Endereços virtuais do título.
+- Identidade física quando conhecida.
+- Gerações de mapeamento.
+- Aliases.
+- Resolução por intervalos.
+- Invalidação após remapeamento.
+
+A identidade física deve ser independente da geração do mapeamento virtual e da identidade do recurso D3D12.
+
+Não desejamos realizar buscas globais por página em cada draw.
+
+## 5.2. Shared Backing
+
+Utilizar compartilhamento direto da memória original quando:
+
+- A região for efetivamente compartilhável.
+- O intervalo cumprir os requisitos de contiguidade.
+- O heap e recurso D3D12 forem compatíveis.
+- Coerência e lifetime estiverem garantidos.
+
+Não assumir que qualquer memória privada possa ser importada diretamente.
+
+## 5.3. Canonical Copied Backing
+
+Para memória que exige cópia, criar uma representação host canônica compartilhada por consumidores compatíveis.
+
+A ideia é evitar múltiplas Shadows independentes contendo os mesmos dados.
+
+Separar:
+
+- Identidade dos dados.
+- Backing proprietário do recurso.
+- View lógica.
+- Offset.
+- Comprimento.
+- Geração.
+- Versão do conteúdo.
+- Estado de coerência.
+- Dependências em voo.
+
+Começar com consumidores delimitados:
+
+- Vertex buffers.
+- Index buffers.
+- Argumentos de execução indireta.
+- Indirect count buffers.
+
+Avaliar posteriormente descritores persistentes, root views, texturas e recursos graváveis.
+
+Considerar arenas convencionais ou reserved buffers com tile mappings.
+
+A implementação deverá substituir alocações reais, não apenas criar abstrações adicionais.
+
+## 5.4. Coherence Manager
+
+Centralizar o rastreamento de validade e autoridade por intervalos.
+
+Distinguir:
+
+- Conteúdo atualizado na CPU.
+- Conteúdo atualizado na GPU.
+- Conteúdo sincronizado.
+- Intervalos modificados.
+- Versões ainda utilizadas por submissões anteriores.
+- Views invalidadas por remapeamento.
+
+Objetivos:
+
+- Evitar verificações redundantes.
+- Evitar cópias integrais quando somente pequenos intervalos mudaram.
+- Reduzir snapshots.
+- Preservar a ordem das operações.
+- Evitar corrupção gráfica.
+
+Não assumir que escritas da CPU possam ser interceptadas perfeitamente sem custo ou limitações.
+
+## 5.5. Upload Scheduler
+
+Substituir preparação monolítica de centenas de MiB por streaming incremental quando semanticamente possível.
+
+Utilizar:
+
+- Arenas reutilizáveis.
+- Ring buffers.
+- Subalocação.
+- Retirement por fences.
+- Controle de crescimento.
+- Eliminação de intervalos redundantes.
+- Agrupamento de transferências.
+
+Dividir uma alocação em vários buffers simultaneamente ativos não constitui redução efetiva de memória.
+
+Precisamos encontrar fronteiras seguras de submissão e reduzir o pico simultâneo de dados.
+
+## 5.6. Resource Allocator
+
+Utilizar pools organizados por propriedades de memória e compatibilidade:
+
+- DEFAULT buffers.
+- DEFAULT textures.
+- UPLOAD.
+- READBACK.
+- Recursos transitórios.
+- Descritores.
+
+Avaliar placed resources, subalocação de heaps, alinhamento, fragmentação e reaproveitamento.
+
+Considerar D3D12 Memory Allocator ou implementação equivalente adaptada ao Rust.
+
+Não presumir que subalocação elimine duplicação de conteúdo.
+
+## 5.7. Budget and Residency Controller
+
+Controlar separadamente:
+
+- Commit do sistema.
+- Memória privada.
+- Working set.
+- Orçamento LOCAL da GPU.
+- Orçamento NON_LOCAL.
+- Recursos ativos.
+- Recursos ociosos.
+- Recursos em voo.
+- Recursos reconstruíveis.
+
+Implementar backpressure antes da exaustão da memória.
+
+Aguardar apenas trabalho efetivamente submetido que possa liberar recursos.
+
+Nunca aguardar fences de submissões que ainda dependem da própria alocação.
+
+Evitar deadlocks e starvation.
+
+Se não existir possibilidade segura de progresso, encerrar controladamente, sem saturar completamente o sistema.
+
+Não utilizar limites arbitrários para descartar comandos gráficos válidos.
+
+## 5.8. Sparse Memory
+
+Investigar reserved buffers e tiled resources para representar grandes espaços virtuais com memória comprometida sob demanda.
+
+O modelo é inspirado no Xenia.
+
+Sabemos que:
+
+- O Xenia controla a memória física emulada.
+- O VIctory não possui necessariamente o mesmo controle.
+- O modelo do Xenia ainda realiza cópias.
+- Reserved resources não transformam automaticamente memória privada em backing importável.
+- O suporte do dispositivo não garante viabilidade de todas as operações desejadas.
+
+Avalie criticamente se memória esparsa é realmente a melhor opção ou se arenas convencionais seriam superiores.
+
+## 5.9. Command Translation and Caching
+
+Reduzir o trabalho repetido de preparação gráfica.
 
 Investigar:
 
-1. Se VICTORY_GPURO_SPLIT está chegando ao processo.
-2. Quantidade de chamadas gpuro::noted.
-3. Distribuição dos bits de proteção recebidos.
-4. Quantidade e tamanho das regiões classificadas como GPU read-only.
-5. Interseção dessas regiões com os intervalos de escritas declaradas.
-6. Possíveis perdas de classificação durante remapeamentos e desalocações.
+- Representação intermediária de comandos.
+- Cache de tradução.
+- Reutilização de resolução de recursos.
+- Cache de estados gráficos.
+- Cache e reciclagem de descritores.
+- Eliminação de chamadas redundantes.
+- Agrupamento de barreiras.
+- Reutilização de command lists quando seguro.
+- Preparação paralela.
 
-Última amostra de memória DXGI:
-- VRAM: 5241 MB utilizados de 7379 MB de orçamento.
-- Memória compartilhada: 6614 MB utilizados de 7322 MB de orçamento.
-- 3280 MB de janelas referenciadas por descritores.
-- 2460 MB de janelas solicitadas sem comprimento.
-- 233,2 MB de snapshots por frame.
+Endereços, gerações, estados e dependências dinâmicas precisam ser respeitados.
 
-Snapshots: 934727 granules comprometidos, 58420 MB acumulados durante a execução. Não confundir volume acumulado com memória simultaneamente comprometida.
+## 5.10. Shader Pre-Compilation
 
-O Shared Guard pode ter contribuído para evitar as falhas anteriores, mas precisa de A/B controlado.
+Investigar pré-compilação de shaders e pipelines.
 
-Próximas prioridades:
-- Corrigir ou diagnosticar GPURO.
-- Portar o descriptor batching do VIctory-RDNA, resolvendo os conflitos com segurança.
-- Continuar o desenvolvimento do zero-copy.
-- Investigar os pipelines host ausentes.
-- Preservar as correções de reutilização de command lists.
+Proposta:
 
-Não alterar Windows, pagefile, resolução ou qualidade gráfica.
+- Identificar shaders e PSOs utilizados.
+- Separar tradução de shader e compilação de pipeline.
+- Manter cache persistente no SSD.
+- Carregar resultados sob demanda.
+- Limitar concorrência de compilação.
+- Evitar pré-carregar tudo na RAM.
+- Invalidar caches incompatíveis com GPU, driver ou versão da tradução.
+- Reduzir compilações durante gameplay.
 
-As cargas gráficas dos testes não foram idênticas. Não declarar ganhos definitivos de FPS sem benchmark controlado.
+O VIctory já possui mecanismos de pipeline cache. A proposta é revisar, aproveitar e melhorar o sistema existente.
+
+## 5.11. Texture Streaming
+
+Investigar:
+
+- Residência de mipmaps sob demanda.
+- Tiled textures.
+- Sampler Feedback, se suportado e adequado.
+- Eviction de dados reconstruíveis.
+- Reutilização de staging.
+- Redução de conversões redundantes.
+- Preservação de formatos comprimidos quando possível.
+
+Separar streaming sem perda intencional de qualidade de opções que efetivamente reduzam a qualidade máxima das texturas.
+
+## 5.12. Resolution Management
+
+Avaliar controle real da resolução interna.
+
+Possíveis perfis:
+
+- Original.
+- 900p.
+- 720p.
+- 540p experimental.
+
+Não confundir resolução interna com resolução da janela.
+
+Precisamos considerar:
+
+- Render targets.
+- Depth buffers.
+- Viewports.
+- Scissor rectangles.
+- Constantes de shaders.
+- Recursos temporais.
+- Coordenadas de amostragem.
+- Históricos de pós-processamento.
+
+Avaliar se a camada de compatibilidade possui informação suficiente para alterar essas dimensões corretamente.
+
+## 5.13. Upscaling
+
+Avaliar FSR como recurso posterior e opcional.
+
+Não assumir que upscaling resolverá gargalos de CPU.
+
+Considerar custo de integração, buffers necessários, memória adicional e integridade gráfica.
+
+Frame generation não faz parte da meta de 30 FPS reais.
+
+---
+
+# 6. Orçamento de memória proposto
+
+Metas preliminares, sujeitas à revisão:
+
+- Memória privada do VIctory: 6–8 GiB.
+- Utilização de VRAM: aproximadamente 5–6,5 GiB, condicionada ao orçamento real do dispositivo.
+- Margem de commit do sistema: preferencialmente superior a 4 GiB.
+- Uploads transitórios: 128–256 MiB inicialmente.
+- Readback transitório: 64–128 MiB inicialmente.
+- Snapshots: somente quando indispensáveis.
+
+Esses valores ainda não foram validados.
+
+Precisamos descobrir o piso mínimo de memória original do título e os requisitos reais de recursos simultaneamente ativos.
+
+Não trate esses objetivos como limites rígidos capazes de garantir funcionamento.
+
+Questione se são realistas e proponha um orçamento melhor fundamentado.
+
+---
+
+# 7. Referências arquiteturais estudadas
+
+Utilize estas referências e procure outras quando necessário.
+
+## Xenia
+
+https://github.com/xenia-project/xenia
+
+Investigar:
+
+- SharedMemory.
+- D3D12 shared memory.
+- Validity tracking.
+- Cache de texturas.
+- Processamento gráfico.
+- Upload buffer pools.
+- Pipeline cache.
+
+## AMD D3D12 Memory Allocator
+
+https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator
+
+Investigar:
+
+- Suballocation.
+- Linear allocators.
+- Virtual allocator.
+- Heap management.
+- Fragmentation.
+- Aliasing.
+
+## DXVK
+
+https://github.com/doitsujin/dxvk
+
+Investigar gerenciamento de memória, pipelines e tradução eficiente.
+
+## VKD3D-Proton
+
+https://github.com/ValveSoftware/vkd3d-proton
+
+Investigar tradução gráfica, heaps, sincronização e descritores.
+
+## RPCS3
+
+https://github.com/RPCS3/rpcs3
+
+Investigar caches gráficos, recursos transitórios e processamento de comandos.
+
+## Microsoft
+
+https://learn.microsoft.com/en-us/windows/win32/direct3d12/fence-based-resource-management
+
+Investigar fences, residência, reserved resources, enhanced barriers, pipeline libraries e command lists.
+
+## AMD GPUOpen
+
+https://gpuopen.com/learn/rdna-performance-guide/
+
+Investigar recomendações específicas para a arquitetura RDNA.
+
+Não limite sua investigação a essas referências. Procure papers, documentação técnica, projetos open source e implementações alternativas.
+
+Respeite as licenças de software.
+
+---
+
+# 8. Perguntas obrigatórias para a revisão
+
+Responda criteriosamente a todas.
+
+1. A arquitetura proposta possui fundamentos corretos?
+
+2. Quais premissas estão erradas, incompletas ou excessivamente otimistas?
+
+3. Qual é o piso teórico e prático de memória necessário para essa camada de compatibilidade?
+
+4. É razoável tentar executar esse workload com 16 GB de RAM e 8 GB de VRAM?
+
+5. A arquitetura de backing canônico realmente reduziria o consumo ou poderia apenas deslocar o problema?
+
+6. Existe uma arquitetura superior à proposta híbrida?
+
+7. Devemos utilizar reserved buffers, arenas convencionais ou outra representação?
+
+8. Como garantir coerência CPU/GPU sem realizar cópias e verificações excessivas?
+
+9. Como tratar páginas privadas, regiões descontínuas, aliases e remapeamentos?
+
+10. Como eliminar a alocação monolítica de aproximadamente 410 MiB sem violar dependências gráficas?
+
+11. Como impedir crescimento descontrolado de recursos indispensáveis simultaneamente ativos?
+
+12. A pré-compilação de shaders ajudaria significativamente nesse caso?
+
+13. Qual seria a estratégia mais eficiente de cache persistente?
+
+14. A redução da resolução interna seria tecnicamente viável dentro da camada de compatibilidade?
+
+15. Texture streaming poderia produzir ganhos maiores que resolução reduzida?
+
+16. Existem mecanismos de compressão, compactação, eviction ou reconstrução de recursos que deveriam ser considerados?
+
+17. Seria vantajoso reconsiderar completamente o backend D3D12 e utilizar Vulkan? Justifique o custo e os benefícios.
+
+18. Quais oportunidades importantes não foram consideradas na proposta?
+
+19. Qual subsistema apresenta maior potencial de redução de frame time?
+
+20. Qual seria a ordem correta de implementação?
+
+21. Quais alterações anteriores deveriam ser mantidas, substituídas ou revertidas?
+
+22. Quais riscos de corrupção gráfica, deadlock, race condition ou regressão de desempenho existem?
+
+23. Quais testes e ferramentas de profiling são indispensáveis?
+
+24. Quais evidências ainda faltam para avaliar a viabilidade de atingir 30 FPS?
+
+25. Se você tivesse liberdade para redesenhar completamente a arquitetura, o que faria de diferente?
+
+---
+
+# 9. Formato obrigatório da resposta
+
+Organize sua análise nas seguintes seções.
+
+## A. Parecer executivo
+
+Apresente sua avaliação geral e identifique os principais problemas da proposta.
+
+## B. Crítica arquitetural
+
+Analise cada subsistema.
+
+Classifique as propostas como:
+
+- Aprovar.
+- Aprovar com modificações.
+- Rejeitar.
+- Evidência insuficiente.
+
+Explique tecnicamente cada decisão.
+
+## C. Arquitetura alternativa
+
+Apresente sua própria arquitetura.
+
+Inclua:
+
+- Componentes.
+- Responsabilidades.
+- Fluxo de dados.
+- Ownership.
+- Coerência.
+- Lifetime.
+- Sincronização.
+- Gerenciamento de recursos.
+- Tratamento de pressão de memória.
+
+Utilize diagramas quando ajudarem.
+
+## D. Orçamento de memória
+
+Proponha uma distribuição de memória considerando 16 GB de RAM e 8 GB de VRAM.
+
+Diferencie valores medidos, metas propostas e hipóteses.
+
+Identifique o piso de memória que ainda precisa ser medido.
+
+## E. Orçamento de desempenho
+
+Considere 33,3 ms por frame para 30 FPS.
+
+Analise CPU, GPU, sincronização, memória, tradução, shaders e operações auxiliares.
+
+Não some tempos que possam ocorrer simultaneamente.
+
+## F. Matriz de prioridades
+
+Para cada intervenção, informe:
+
+- Impacto potencial.
+- Evidência disponível.
+- Complexidade.
+- Risco.
+- Dependências.
+- Como validar.
+- Critério de aceitação.
+- Condição de rollback.
+
+## G. Roadmap de implementação
+
+Apresente etapas ordenadas que possam ser entregues ao Codex.
+
+Cada etapa deve possuir resultado funcional e mensurável.
+
+Evite um roadmap composto apenas de instrumentação e documentação.
+
+## H. Decisões que você contestaria
+
+Liste as decisões da proposta original que você considera incorretas ou perigosas.
+
+Apresente argumentos técnicos que possam ser utilizados em um debate com a outra IA.
+
+## I. Pesquisa complementar
+
+Apresente referências verificáveis.
+
+Quando possível, indique arquivos, funções, algoritmos e implementações específicas.
+
+## J. Veredito final
+
+Responda:
+
+- Qual arquitetura você adotaria?
+- O que implementaria primeiro?
+- O que evitaria completamente?
+- O objetivo de 30 FPS parece tecnicamente plausível?
+- O que precisaria ser demonstrado antes de estabelecer uma previsão?
+
+---
+
+# 10. Regras de rigor
+
+Não concorde automaticamente com a proposta.
+
+Não confunda alocação virtual com memória residente.
+
+Não confunda capacidade reciclável com memória devolvida ao sistema.
+
+Não confunda reutilização de recursos com eliminação de cópias.
+
+Não atribua todo o commit do Windows ao VIctory.
+
+Não considere testes unitários aprovados como prova de ganho em gameplay.
+
+Não considere FPS em telas leves como desempenho real.
+
+Não proponha descartar operações gráficas válidas.
+
+Não prometa ganhos sem benchmark.
+
+Não apresente percentuais de confiança arbitrários como evidência científica.
+
+Não recomende simplesmente aumentar RAM ou pagefile.
+
+Não presuma que toda memória seja diretamente importável.
+
+Não presuma que reduzir resolução resolva gargalos de CPU.
+
+Não recomende uma reescrita completa sem avaliar o custo de perder a compatibilidade existente.
+
+Diferencie claramente:
+
+- Fatos verificados.
+- Inferências técnicas.
+- Hipóteses.
+- Propostas.
+- Riscos.
+- Informações ainda desconhecidas.
+
+Se você não tiver acesso ao working tree atualizado, declare essa limitação.
+
+Quero a análise mais criteriosa possível, mesmo que ela contradiga completamente a proposta inicial.
+
+Nosso objetivo é construir a melhor arquitetura tecnicamente possível para o VIctory dentro das limitações desse hardware, e não defender as decisões tomadas anteriormente.
