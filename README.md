@@ -1,3 +1,18 @@
+# V2-20 (02/12/2026) — branch `perf/wc-no-back`
+
+Sobre `perf/v2-19-handoff`. Porte do `JAXE_WC_NO_BACK`/`JAXE_WC_KEEP_STORES`
+do fork eikkapine/victory-amd: escritas de shaders em memória que o título
+pediu como write-combined ficam na GPU (sem snapshot nem copy-back). Não
+compilado. Detalhes, tabela de diferenças com o fork e como testar:
+`docs/architecture-stage20.md`. Perfil do launcher: `V2-20 - combined + WC
+no-back (test)`; controle: `V2-18 - combined (test)`.
+
+Atenção: o fork limita texturas (`JAXE_TEXTURE_MAX`, padrão 1024) e usa
+FSR/frame generation no launcher. Seus números de FPS não são comparáveis
+em qualidade com os deste projeto.
+
+---
+
 # Continuidade do projeto — V2-19 (01/12/2026)
 
 **Leia esta seção antes do histórico.** Meta: gameplay real a 30 FPS estáveis na RX 6600 XT (8 GB), Ryzen 5 5500, 16 GB RAM, Windows 11, sem tela preta, draws omitidos ou crashes. Melhorar o VIctory, não adaptar o computador aos problemas dele. Não prometer 30 FPS sem benchmark.

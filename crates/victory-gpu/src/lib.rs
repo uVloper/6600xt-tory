@@ -41,6 +41,8 @@ pub mod frame;
 mod book;
 #[cfg(windows)]
 mod gpuro;
+#[cfg(windows)]
+mod wc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod gpu_write_journal;
 #[cfg(windows)]
@@ -140,6 +142,7 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_secti
 #[cfg(windows)]
 pub fn title_memory_protection(at: usize, size: usize, protect: u32) {
     gpuro::noted(at, size, protect);
+    wc::title_memory_protection(at, size, protect);
 }
 #[cfg(windows)]
 pub use watch::{

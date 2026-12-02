@@ -60,6 +60,11 @@ pub(crate) struct Shadow {
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
     flights: Mutex<Flights>,
+    /// With `VICTORY_WC_NO_BACK=1`: ranges shaders wrote and that were not
+    /// copied back ([`crate::wc::no_back`]): title memory there is older
+    /// than the copy for good, so a refresh that cannot tell what the CPU
+    /// wrote (not watched) leaves them out.
+    card_owned: Mutex<crate::wc::Ranges>,
     /// The copy's bytes before the submission ran, for the ranges its
     /// shaders write (`pending`), each at its offset in the copy: what the
     /// GPU wrote differs. Room for the whole copy is reserved; only those
@@ -3851,6 +3856,7 @@ impl Shadow {
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
+            card_owned: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
             kept: Mutex::default(),
@@ -4639,10 +4645,24 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        // Ranges the card keeps (`VICTORY_WC_NO_BACK`): left out where the
+        // write watch cannot say which pages the CPU wrote, so a whole copy
+        // would put the title's old bytes over what shaders wrote.
+        let owned: Vec<(usize, usize)> = if crate::wc::no_back() && !self.watched_known() {
+            self.card_owned.lock().unwrap_or_else(|e| e.into_inner()).overlapping(from, to).collect()
+        } else {
+            Vec::new()
+        };
+        if !owned.is_empty() {
+            let left: usize = owned.iter().map(|&(a, e)| e.min(to) - a.max(from)).sum();
+            crate::wc::unwatched(left as u64);
+        }
         // Take the plan under the existing pending lock, then release it
         // before doing any refresh (as in the legacy path).
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(gaps) = pending.gaps(from, to) {
+        if owned.is_empty()
+            && let Some(gaps) = pending.gaps(from, to)
+        {
             drop(pending);
             return gaps.into_iter().map(|(a, b)| self.update_free(a, b)).sum();
         }
@@ -4650,6 +4670,7 @@ impl Shadow {
             .filter(|&(a, e)| a < to && e > from)
             .collect();
         drop(pending);
+        busy.extend(owned);
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -5048,6 +5069,36 @@ impl Shadow {
     /// ([`cards`]).
     pub(crate) fn carded(&self) -> bool {
         self.card.is_some()
+    }
+
+    /// Whether the memory behind the copy is write-watched, by the kernel
+    /// or the guards, as of its last refresh (not before the first).
+    pub(crate) fn watched_known(&self) -> bool {
+        matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+    }
+
+    /// Shaders write `[address, address + len)` and it is not copied back
+    /// (`VICTORY_WC_NO_BACK`, [`crate::wc::skip_back`]): the copy holds the
+    /// newest bytes there from now on (see [`Shadow::update`]). Ported from
+    /// eikkapine/victory-amd (`Shadow::card_owns`, GPL-3.0).
+    pub(crate) fn card_owns(&self, address: usize, len: usize) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return;
+        }
+        self.card_owned.lock().unwrap_or_else(|e| e.into_inner()).add(from, to);
+        // Title memory there holds older bytes than the card: a refresh of a
+        // part the CPU wrote sends up only the dwords it changed, not the
+        // part whole over what shaders wrote beside them (the CPU's side
+        // holds what title memory held, as nothing comes back).
+        if self.card.is_some() {
+            if crate::wc::keep_stores() {
+                self.keep_stores();
+            }
+        } else {
+            crate::wc::uncarded((to - from) as u64);
+        }
     }
 
     /// Shaders store in it what is not declared: from here on only the dwords

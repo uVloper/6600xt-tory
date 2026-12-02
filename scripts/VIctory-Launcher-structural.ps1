@@ -43,19 +43,19 @@ function Check([string]$name,[int]$y,[bool]$enabled) {
 $heading=Label 'VIctory' 22 12 420 44
 $heading.Font=New-Object Drawing.Font('Segoe UI',25,[Drawing.FontStyle]::Bold)
 $heading.ForeColor=[Drawing.Color]::FromArgb(237,67,71)
-[void](Label 'Structural memory | V2-19 | diagnostics build' 24 61 650)
+[void](Label 'Structural memory | V2-20 | diagnostics build' 24 61 650)
 [void](Label 'Game executable' 24 97 180)
 $game=New-Object Windows.Forms.TextBox; $game.Location=New-Object Drawing.Point(24,125); $game.Size=New-Object Drawing.Size(552,27); $game.Text=$lastGame; $f.Controls.Add($game)
 $browse=Button 'Browse...' 585 123 87 29
 $browse.Add_Click({$d=New-Object Windows.Forms.OpenFileDialog; $d.Filter='Game executable (*.exe)|*.exe'; $d.CheckFileExists=$true; if ($d.ShowDialog() -eq [Windows.Forms.DialogResult]::OK) {$game.Text=$d.FileName}; $d.Dispose()})
-$profile=Combo 'Memory port' 170 @('Control - Stage 4','AMD memory port','Canonical windows (experimental)','Physical sections (experimental)','Flat windows + prelude pool (recommended)','V2 shared backing (experimental)','V2 descriptor ownership (experimental)','V2 coherency coverage (experimental)','V2 retirement scheduler (experimental)','V2 renderer (experimental)','V2 integrated async (experimental)','V2-12 - baseline (control)','V2-18 - CPU and snapshots (test)','V2-18 - GPU comparisons (test)','V2-18 - combined (test)','V2-18 - combined + coverage (experimental)','V2-19 - small snapshot heap (test)') 16
+$profile=Combo 'Memory port' 170 @('Control - Stage 4','AMD memory port','Canonical windows (experimental)','Physical sections (experimental)','Flat windows + prelude pool (recommended)','V2 shared backing (experimental)','V2 descriptor ownership (experimental)','V2 coherency coverage (experimental)','V2 retirement scheduler (experimental)','V2 renderer (experimental)','V2 integrated async (experimental)','V2-12 - baseline (control)','V2-18 - CPU and snapshots (test)','V2-18 - GPU comparisons (test)','V2-18 - combined (test)','V2-18 - combined + coverage (experimental)','V2-19 - small snapshot heap (test)','V2-20 - combined + WC no-back (test)') 17
 $grid=Combo 'Window grid (KiB)' 207 @('512','1024','2048','4096') 0
 $inplace=Combo 'In-place windows (experimental)' 244 @('Off','On - private committed windows only') 0
 $dred=Combo 'D3D12 device removal data' 281 @('Light','Full','Faults only','Off') 0
 $debug=Check 'D3D12 debug layer (diagnostics; can be slower and use more RAM)' 320 $false
 $panel=Check 'Show performance overlay' 352 $true
 $probe=Check 'Capture detailed frame probe' 384 $false
-[void](Label 'V2-19: small snapshot backing; compare with V2-18 combined.' 24 421 650 42)
+[void](Label 'V2-20: WC no-back over V2-18 combined; compare with V2-18 combined (14).' 24 421 650 42)
 $play=Button 'PLAY' 24 472 280 42
 $play.BackColor=[Drawing.Color]::FromArgb(185,37,43)
 $logs=Button 'Open logs' 316 472 160 42
@@ -80,6 +80,7 @@ $play.Add_Click({
             VICTORY_AMD_UPLOAD_REUSE='0'; VICTORY_AMD_WINDOW_BUDGET_MB='0'; VICTORY_AMD_STALE_TEXTURES='0';
             VICTORY_CANONICAL_WINDOWS='0'; VICTORY_STATE_PRELUDE_POOL='0'; VICTORY_SECTION_PORT='0'; VICTORY_SECTION_PORT_MB='512'; VICTORY_V2_SHARED_BACKING='0'; VICTORY_V2_DESCRIPTOR_RETIRE='0'; VICTORY_V2_COHERENCY='0'; VICTORY_V2_RETIREMENT='0'; VICTORY_V2_RENDERER='0'; VICTORY_BATCH_DESCRIPTOR_READS='0'; VICTORY_TEXTURE_SERVICE_INDEX='0'; VICTORY_DEFERRED_METADATA_REUSE='0';
             VICTORY_SMALL_SNAPSHOT_HEAP='0'; VICTORY_FINE_SNAPSHOT_COMMIT='0'; VICTORY_SNAPSHOT_FIT='0'; VICTORY_CONTAINING_WINDOWS='0'; VICTORY_SPARSE_DESCRIPTOR_RECORDS='0'; VICTORY_PACED_ALLOCATOR_TRIM='0'; VICTORY_INDEX_PICKED_WRITES='0'; VICTORY_CARD_SMALL_MB='0';
+            VICTORY_WC_NO_BACK='0'; VICTORY_WC_KEEP_STORES='0'; VICTORY_WC_STATS='0';
             VICTORY_WINDOW_KB=[string]$grid.SelectedItem; VICTORY_D3D12_DEBUG='0'; VICTORY_PANEL='0';
             VICTORY_D3D12_DRED=@('light','1','faults','0')[$dred.SelectedIndex]; VICTORY_LOG='info'
         }
@@ -118,14 +119,16 @@ $play.Add_Click({
             $more.VICTORY_BATCH_DESCRIPTOR_READS='1'; $more.VICTORY_TEXTURE_SERVICE_INDEX='1'; $more.VICTORY_DEFERRED_METADATA_REUSE='1'
             $more.VICTORY_CARD_BUFFERS_MIN_MB='16'; $more.VICTORY_CARD_BUFFERS_MIN_KB='0'; $more.VICTORY_CARD_BUFFERS_MB='512'; $more.VICTORY_CARD_ALL='0'; $more.VICTORY_KEEP_SNAPSHOTS='0'
         }
-        if ($profile.SelectedIndex -in @(12,14,15,16)) {
+        if ($profile.SelectedIndex -in @(12,14,15,16,17)) {
             $more.VICTORY_FINE_SNAPSHOT_COMMIT='1'; $more.VICTORY_SNAPSHOT_FIT='1'; $more.VICTORY_CONTAINING_WINDOWS='1'
             $more.VICTORY_SPARSE_DESCRIPTOR_RECORDS='1'; $more.VICTORY_PACED_ALLOCATOR_TRIM='1'; $more.VICTORY_INDEX_PICKED_WRITES='1'
         }
-        if ($profile.SelectedIndex -in @(13,14,15,16)) {
+        if ($profile.SelectedIndex -in @(13,14,15,16,17)) {
             $more.VICTORY_CARD_BUFFERS_MIN_MB='1'; $more.VICTORY_CARD_BUFFERS_MIN_KB='0'; $more.VICTORY_CARD_BUFFERS_MB='768'; $more.VICTORY_CARD_SMALL_MB='256'; $more.VICTORY_CARD_ALL='0'
         }
         if ($profile.SelectedIndex -eq 16) { $more.VICTORY_SMALL_SNAPSHOT_HEAP='1' }
+        # V2-20: shaders' writes into write-combined title memory stay on the card (port of eikkapine/victory-amd).
+        if ($profile.SelectedIndex -eq 17) { $more.VICTORY_WC_NO_BACK='1'; $more.VICTORY_WC_KEEP_STORES='1'; $more.VICTORY_WC_STATS='1' }
         if ($profile.SelectedIndex -eq 15) { $more.VICTORY_V2_COHERENCY='1' }
         if ($debug.Checked) {$more.VICTORY_D3D12_DEBUG='1'}
         if ($panel.Checked) {$more.VICTORY_PANEL='1'}
