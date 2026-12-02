@@ -76,6 +76,41 @@ impl Region {
 // SAFETY: D3D12 objects are free-threaded; the view is only an integer here.
 unsafe impl Send for Region {}
 
+/// `VICTORY_SECTION_PORT_REGIONS=1` (off by default): one region per
+/// contiguous physical stretch, as eikkapine/victory-amd's renderer port #1
+/// (`port.rs`, GPL-3.0) opens the title's whole 32-bit graphics heap once.
+/// The region's stretch is grown from the first request to the longest run
+/// of consecutive pages of one section around it (up to [`REGION_MOST`]),
+/// mapped once through a view of ours, opened as one heap, and given ONE
+/// placed buffer over all of it. Every later title buffer or window whose
+/// pages lie in the stretch, at any virtual address that shows them, gets
+/// that same buffer at its offset (`Placed::bias`): no second placed
+/// resource over the same pages, and one physical identity for all aliases.
+/// Without it each request opens a region of its own exact extent and a
+/// later overlapping request is refused (the title's 174 MB heap and the
+/// buffers inside it could not both be in place).
+fn regions() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SECTION_PORT_REGIONS").is_some_and(|v| v == "1"))
+}
+
+/// The longest stretch one region may cover: its pages are kept by the heap
+/// while it stands.
+const REGION_MOST: u64 = 512 << 20;
+
+/// `VICTORY_SECTION_PORT_ASYNC=1` (off by default): the port with the
+/// relay, late waits and the thin translator on, as eikkapine/victory-amd
+/// runs its renderer port #1. What that assumes, in that fork's words: the
+/// CPU steps of ours that read this memory at submission (fills of
+/// constant buffers, the title's buffer copies done on the CPU) read what
+/// the title's CPU wrote, not what a submission still in the air writes
+/// there; nothing tells the flights' writes to in-place memory, so nothing
+/// waits for them.
+fn async_allowed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SECTION_PORT_ASYNC").is_some_and(|v| v == "1"))
+}
+
 fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
@@ -84,6 +119,12 @@ fn mode() -> u8 {
             Ok("2") => 2, // all contiguous physical ranges, experimental
             _ => 0,
         };
+        if wanted != 0 && async_allowed() {
+            tracing::warn!(
+                "section port with asynchronous submissions (VICTORY_SECTION_PORT_ASYNC=1): CPU steps that read in-place memory do not wait for flights that write it"
+            );
+            return wanted;
+        }
         if wanted != 0 && (crate::host::late()
             || crate::shadow::relay()
             || std::env::var_os("VICTORY_THIN").is_none_or(|v| v != "0")
@@ -95,6 +136,59 @@ fn mode() -> u8 {
         }
         wanted
     })
+}
+
+/// Since the start: requests answered by an existing region's buffer, and
+/// regions opened grown past the request.
+static REGION_HITS: AtomicU64 = AtomicU64::new(0);
+static REGIONS_GROWN: AtomicU64 = AtomicU64::new(0);
+
+/// The longest run of consecutive pages of one section around
+/// `[lo, lo + bytes)`, 64 KiB aligned, within [`REGION_MOST`] (and below
+/// 4 GiB in mode 1): grown by doubling, then by halves back down. The
+/// caller holds the views' lock.
+fn grow(v: &Views, lo: u64, bytes: u64) -> Option<(u64, u64, super::physical::Run)> {
+    let k = K64 as u64;
+    let ok = |a: u64, n: u64| -> Option<super::physical::Run> {
+        if n == 0 || n > REGION_MOST || (mode() == 1 && a.checked_add(n)? > LOW) {
+            return None;
+        }
+        v.physical.resolve(&v.views, a as usize, n as usize)
+    };
+    let mut run = ok(lo, bytes)?;
+    let (mut a, mut n) = (lo, bytes);
+    // Forward: doubling steps, then halving ones.
+    let mut step = k.max(n);
+    while step >= k {
+        match a.checked_add(n).and(ok(a, n + step)) {
+            Some(r) => {
+                n += step;
+                run = r;
+                step *= 2;
+            }
+            None => step /= 2,
+        }
+        if step > REGION_MOST {
+            break;
+        }
+    }
+    // Backward, the same.
+    let mut step = k.max(n);
+    while step >= k {
+        match a.checked_sub(step).and_then(|b| ok(b, n + step)) {
+            Some(r) => {
+                a -= step;
+                n += step;
+                run = r;
+                step *= 2;
+            }
+            None => step /= 2,
+        }
+        if step > REGION_MOST {
+            break;
+        }
+    }
+    Some((a, n, run))
 }
 
 fn budget() -> u64 {
@@ -156,6 +250,42 @@ pub(super) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     let v = views();
     let Some(run) = v.physical.resolve(&v.views, lo as usize, bytes as usize) else {
         rejected(1); return None;
+    };
+    // One region per stretch: a request whose pages lie in a live region
+    // gets that region's buffer at its offset.
+    if regions() {
+        if let Some(region) = live.iter_mut().find(|r| {
+            r.buffer.is_some() && r.section_id == run.span.section && r.offset <= run.span.start && run.span.end <= r.offset + r.bytes
+        }) {
+            let into = run.span.start - region.offset;
+            let alias = Alias { virtual_start: lo.checked_sub(into)?, generation: run.generation };
+            if !note_alias(&mut region.aliases, alias) {
+                ALIAS_LIMIT.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let (buffer, heap) = (region.buffer.clone()?, region.heap.clone()?);
+            let bias = into + (start - lo);
+            // SAFETY: the registry holds a live resource.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() }.checked_add(bias)?;
+            count_view(window, len);
+            REGION_HITS.fetch_add(1, Ordering::Relaxed);
+            return Some(Placed { buffer, heap, gpu, bias, section_backed: true });
+        }
+    }
+    // A new region: with `regions`, the whole stretch around the request.
+    // (Grown over a live region, it would be a second placed resource over
+    // those pages: the request's own extent then, as without the switch.)
+    let grown = if regions() { grow(&v, lo, bytes) } else { None }.filter(|(_, _, r)| {
+        !live.iter().any(|old| old.section_id == r.span.section && overlaps(old.offset, old.bytes, r.span.start, r.span.end - r.span.start))
+    });
+    let (lo, bytes, run) = match grown {
+        Some((a, n, r)) => {
+            if n > bytes {
+                REGIONS_GROWN.fetch_add(1, Ordering::Relaxed);
+            }
+            (a, n, r)
+        }
+        None => (lo, bytes, run),
     };
     let (handle, section_id, offset) = (run.handle, run.span.section, run.span.start);
     if offset % K64 as u64 != 0 {
@@ -278,6 +408,8 @@ pub(super) fn sweep() {
             aliases_tracked = live.iter().map(|r| r.aliases.len()).sum::<usize>(),
             reused_views = REUSED.load(Ordering::Relaxed),
             reused_logical_mib = REUSED_BYTES.load(Ordering::Relaxed) >> 20,
+            region_hits = REGION_HITS.load(Ordering::Relaxed),
+            regions_grown = REGIONS_GROWN.load(Ordering::Relaxed),
             alias_limit = ALIAS_LIMIT.load(Ordering::Relaxed),
             "section port lifetime census");
     }

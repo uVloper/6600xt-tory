@@ -94,3 +94,51 @@ Comparar:
 
 Se houver artefato: rodar de novo com `VICTORY_WC_NO_BACK_MIN_KB=1024`
 (menos faixas na GPU) para isolar.
+
+---
+
+# V2-21 — regiões do section port (porte do renderer port #1 do fork AMD)
+
+O `section_port.rs` da V2 já adaptava o renderer port #1 do fork AMD, com
+duas limitações que o fork não tem:
+
+1. **Uma região por pedido exato.** Cada buffer ou janela abria uma vista,
+   um heap e um placed buffer do tamanho dele, e um pedido seguinte que
+   sobrepunha as mesmas páginas era recusado (`overlaps`). O heap gráfico
+   de 32 bits do título (185 MB, com o buffer de 174 MB e os buffers dentro
+   dele) não podia ficar inteiro in-place.
+2. **Só com submissões síncronas** (`RELAY=0`, `LATE_WAIT=0`, `THIN=0`),
+   o que deixava o perfil mais lento que o controle.
+
+`VICTORY_SECTION_PORT_REGIONS=1` (desligado por padrão):
+- no primeiro pedido, a região cresce até a corrida mais longa de páginas
+  consecutivas de uma seção em volta dele (`grow`, até 512 MiB e abaixo de
+  4 GiB no modo 1), e ganha uma vista nossa, um heap e **um** placed buffer
+  sobre a região inteira;
+- todo pedido seguinte cujas páginas físicas estão numa região viva recebe
+  esse mesmo buffer no offset certo (`Placed::bias`), qualquer que seja o
+  endereço virtual que mostra as páginas. Nunca há dois placed resources
+  sobre as mesmas páginas, e vistas aliasadas viram uma só identidade
+  física;
+- se a região crescida encostaria numa região viva, usa a extensão do
+  pedido (comportamento antigo).
+
+`VICTORY_SECTION_PORT_ASYNC=1` (desligado por padrão): mantém relay, late
+wait e thin ligados, como o fork roda o port. Hipótese do fork: os passos
+da CPU que leem essa memória na submissão (fills de constantes, cópias de
+buffer na CPU) leem o que a CPU do título escreveu, não o que uma submissão
+em voo escreve ali.
+
+Perfil do launcher: `V2-21 - WC no-back + section regions (experimental)`
+(V2-20 + `SECTION_PORT=1`, `SECTION_PORT_REGIONS=1`, `SECTION_PORT_ASYNC=1`).
+
+Linhas de log: `section port lifetime census` (agora com `region_hits` e
+`regions_grown`), `section port: physical pages shared without host copy`,
+`section port with asynchronous submissions`.
+
+Limite: janelas in-place que compartilham o buffer da região não são
+liberadas pela varredura de ociosidade (a contagem de referências do buffer
+não diz mais se um slot a segura). Elas não custam memória (não são cópias),
+só a entrada na tabela.
+
+Não compilado nem executado.
