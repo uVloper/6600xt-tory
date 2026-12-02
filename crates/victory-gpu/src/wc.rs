@@ -136,6 +136,117 @@ pub(crate) fn skip_back(address: usize, len: usize, carded: bool, watched: bool)
     true
 }
 
+// ---------------------------------------------------------------------------
+// Coherence with the other host copies (this tree's addition, not the fork's).
+//
+// A range [`skip_back`] leaves on the card is only in the card copy that owns
+// it: title memory holds older bytes. Every other consumer of those bytes on
+// the host (another title buffer's copy, a window, an exact copy, a texture's
+// staging, a CPU fill or copy at submission) reads title memory. So:
+//
+// - a range is left on the card only while no other host copy overlaps it
+//   (`Shadow::wc_exclusive`, checked at each declaration);
+// - every owned range is kept here ([`own`]); a consumer about to read title
+//   memory over one ([`claim`]: new copies, windows, exact copies, texture
+//   stagings and their detiling, CPU fills and copies) revokes it: its owner
+//   stops leaving writes on the card for good, and its owned ranges are
+//   declared written in the next submission ([`take_flush`]), so that the
+//   card's compare finds what shaders wrote since and lands it in title
+//   memory as any declared write;
+// - the first read by that consumer can still see the older bytes (it comes
+//   before the next submission lands): counted as `claims_before_flush`.
+//   A run where it stays 0 had no such read.
+// ---------------------------------------------------------------------------
+
+/// Owned ranges (union, for a quick look) and by owner.
+struct Owned {
+    union: Ranges,
+    by_owner: Vec<(std::sync::Weak<crate::shadow::Shadow>, usize, usize)>,
+}
+
+static OWNED: std::sync::Mutex<Owned> = std::sync::Mutex::new(Owned { union: Ranges(BTreeMap::new()), by_owner: Vec::new() });
+/// Whether anything is owned: the hot paths look no further if not.
+static ANY_OWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Ranges of revoked owners, to be declared written by the next submission.
+static FLUSH: std::sync::Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+/// Since the start: owners revoked, claims that came before the flush
+/// landed (reads that may have seen older bytes), ranges flushed.
+pub(crate) static COHERENCE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `shadow` owns `[from, to)` of title memory: shaders' writes there are on
+/// its card copy only.
+pub(crate) fn own(shadow: &std::sync::Arc<crate::shadow::Shadow>, from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    let mut owned = OWNED.lock().unwrap_or_else(|e| e.into_inner());
+    owned.union.add(from, to);
+    let weak = std::sync::Arc::downgrade(shadow);
+    match owned.by_owner.iter_mut().find(|(w, a, b)| w.ptr_eq(&weak) && *a <= to && from <= *b) {
+        Some(entry) => {
+            entry.1 = entry.1.min(from);
+            entry.2 = entry.2.max(to);
+        }
+        None => owned.by_owner.push((weak, from, to)),
+    }
+    ANY_OWNED.store(true, Ordering::Release);
+}
+
+/// A host consumer other than `except` is about to read title memory
+/// `[from, to)`: owners of ranges there are revoked. Takes only this
+/// module's locks (callers may hold the copies' tables).
+pub(crate) fn claim(from: usize, to: usize, except: Option<&crate::shadow::Shadow>) {
+    if !ANY_OWNED.load(Ordering::Acquire) || from >= to {
+        return;
+    }
+    let mut owned = OWNED.lock().unwrap_or_else(|e| e.into_inner());
+    if owned.union.overlapping(from, to).next().is_none() {
+        return;
+    }
+    let mut flush = Vec::new();
+    owned.by_owner.retain(|(weak, a, b)| {
+        if *b <= from || *a >= to {
+            return weak.strong_count() > 0;
+        }
+        let Some(owner) = weak.upgrade() else {
+            return false;
+        };
+        if except.is_some_and(|e| std::ptr::eq(e, &*owner)) {
+            return true;
+        }
+        if !owner.wc_revoke() {
+            COHERENCE[0].fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                from = format_args!("{from:#x}"),
+                to = format_args!("{to:#x}"),
+                "write-combined title memory left on the card is read by another host copy: its owner copies back again (VICTORY_WC_NO_BACK)"
+            );
+        }
+        flush.push((owner, *a, *b));
+        false
+    });
+    for (_, a, b) in &flush {
+        owned.union.remove(*a, *b);
+    }
+    // Owners still holding ranges keep theirs in the union.
+    let kept: Vec<(usize, usize)> = owned.by_owner.iter().map(|(_, a, b)| (*a, *b)).collect();
+    for (a, b) in kept {
+        owned.union.add(a, b);
+    }
+    ANY_OWNED.store(!owned.union.is_empty(), Ordering::Release);
+    drop(owned);
+    if !flush.is_empty() {
+        COHERENCE[1].fetch_add(1, Ordering::Relaxed);
+        COHERENCE[2].fetch_add(flush.len() as u64, Ordering::Relaxed);
+        FLUSH.lock().unwrap_or_else(|e| e.into_inner()).extend(flush);
+    }
+}
+
+/// The ranges of revoked owners, for the next submission to declare.
+pub(crate) fn take_flush() -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    std::mem::take(&mut *FLUSH.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// A set of disjoint `[start, end)` ranges, joined where they touch.
 #[derive(Default)]
 pub(crate) struct Ranges(BTreeMap<usize, usize>);
@@ -288,6 +399,12 @@ pub(crate) fn log(sample: Sample) {
     tracing::info!(
         "title memory by what the title asked for (VICTORY_WC_STATS), noted so far: {}",
         (0..KINDS).skip(1).map(|i| format!("{} {} MB", NAMES[i], noted[i] >> 20)).collect::<Vec<_>>().join(", ")
+    );
+    tracing::info!(
+        "write-combined coherence (VICTORY_WC_NO_BACK), since the start: {} owners revoked, {} claims before the flush landed, {} ranges flushed",
+        COHERENCE[0].load(Ordering::Relaxed),
+        COHERENCE[1].load(Ordering::Relaxed),
+        COHERENCE[2].load(Ordering::Relaxed)
     );
     if no_back() {
         let [n, bytes, small, small_bytes, unwatched, unwatched_bytes, uncarded, kept_unwatched, kept_uncarded] = skipped;

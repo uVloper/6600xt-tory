@@ -1358,6 +1358,8 @@ impl Staging {
     }
 
     fn refresh_timed(&self) -> usize {
+        // About to read title memory (`crate::wc::claim`).
+        crate::wc::claim(self.memory as usize, self.memory as usize + self.read, None);
         let size = self.read;
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1682,6 +1684,17 @@ pub(crate) fn unstage(resource: This) {
     if let Some(map) = map.as_mut() {
         map.remove(&(resource as usize));
     }
+}
+
+/// Whether a texture's staging holds any of title memory `[from, to)`.
+pub(crate) fn staged_overlaps(from: usize, to: usize) -> bool {
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().is_some_and(|map| {
+        map.values().any(|s| {
+            let (at, len) = s.memory();
+            at < to && at + len > from
+        })
+    })
 }
 
 /// Where a staged title texture's memory is: address and bytes.
@@ -2054,6 +2067,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
+    crate::wc::claim(s.memory as usize, s.memory as usize + s.read, None);
     map.insert(resource as usize, s.clone());
     Some(s)
 }

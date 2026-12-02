@@ -122,3 +122,46 @@ for comprovado, apagar o que falhou e deixar o launcher com 3–4 perfis.
 - `host.rs`: `defer_copy`, `defer_fill`, `defer_constants` e
   `defer_fill_buffer` alimentam o contador.
 - `inplace.rs`: `section_cpu_step`.
+
+## 5. A1 implementado (V2-22)
+
+### In-place (privado e section port)
+- `Shadow::gpu_writes` de uma cópia in-place agora registra a faixa na lista
+  (`HostList::defer_in_place_written`); as views picked in-place também.
+- Quando a lista termina (`read_backs`, chamado nos três caminhos de
+  conclusão), `note_in_place_writes` junta as faixas e chama
+  `watch::landed_beside(páginas, faixas)`: o mesmo aviso que o landing dá
+  depois de um copy-back. O journal marca as páginas, inclusive em outras
+  vistas das mesmas páginas, e texturas posicionadas ali são refeitas. As
+  outras cópias releem essas páginas no próximo refresh.
+- Contador: `coherence between host copies since the start: in-place
+  writes noted`.
+
+### WC no-back
+- **Exclusividade:** uma faixa só fica na GPU se nenhuma outra cópia do host
+  segura a mesma memória agora (`Shadow::wc_exclusive` →
+  `shadow::others_overlap`: cópias de buffers, janelas, cópias exatas e
+  stagings de textura).
+- **Registro de donos** (`wc::own`): toda faixa deixada na GPU é anotada com
+  a cópia dona.
+- **Revogação** (`wc::claim`): antes de ler a memória do título sobre uma
+  faixa anotada, todo consumidor do host revoga a posse. São eles: criação
+  de cópia de buffer, de janela, de cópia exata, de cópia in-place, de
+  staging de textura, detile de textura, e fills/cópias da CPU na
+  submissão. O dono passa a fazer copy-back normal para sempre.
+- **Flush:** as faixas revogadas entram como escritas declaradas na próxima
+  submissão (`wc::take_flush` em `Host::submit`). A comparação por hash na
+  GPU acha as peças que os shaders mudaram desde o último envio e o landing
+  as põe na memória do título.
+- **Limites conhecidos:**
+  - a primeira leitura do consumidor que revogou ainda pode ver bytes
+    antigos, porque vem antes do flush. Contado em `claims before the flush
+    landed`;
+  - se a CPU subiu dados para uma peça depois da escrita da GPU, o hash
+    daquela peça foi refeito e a escrita da GPU não é achada pela
+    comparação;
+  - cópias de buffers são procuradas entre as 512 que começam abaixo do fim
+    da faixa.
+- Linha de log: `write-combined coherence (VICTORY_WC_NO_BACK)`. Se
+  `owners revoked` ficar em 0 numa execução, nenhum consumidor tocou a
+  memória deixada na GPU, e os limites acima não ocorreram.

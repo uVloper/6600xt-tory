@@ -2780,6 +2780,11 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    /// Title memory the list's shaders may write in place (`crate::inplace`,
+    /// section port): no copy-back tells the other host copies of it, so once
+    /// the list has run it is noted as written beside the guards
+    /// ([`crate::watch::landed_beside`]), as a landing notes what it put in.
+    in_place_written: Vec<(usize, usize)>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -2835,7 +2840,7 @@ impl Deferred {
             )+ };
         }
         clear_bounded!(copies, uploads, kept, bound, refreshed, gpu_written,
-            filled, textures, writes, backs, back_wanted, texture_backs);
+            filled, textures, writes, backs, back_wanted, texture_backs, in_place_written);
         self.budget_zeroed = false;
         self.indirect_readable = 0;
     }
@@ -4449,7 +4454,36 @@ pub(crate) fn walls_trace() -> bool {
 /// ([`late`]) did not, at any stage: the flights' lists were settled
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
+/// Since the start: in-place ranges noted as written after their list ran,
+/// and their bytes.
+pub(crate) static IN_PLACE_NOTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// What `list`'s shaders may have written in place is noted, now that the
+/// list has run: copies of the same memory (nested buffers, windows, exact
+/// copies, textures in it, other views of its pages) take it again at their
+/// next refresh, as after a landing.
+fn note_in_place_writes(list: &HostList) {
+    let ranges = std::mem::take(&mut list.deferred().in_place_written);
+    if ranges.is_empty() {
+        return;
+    }
+    let mut joined = ranges;
+    joined.sort_unstable();
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(joined.len());
+    for (at, end) in joined {
+        match spans.last_mut() {
+            Some((a, e)) if at <= *a + *e => *e = (*e).max(end - *a),
+            _ => spans.push((at, end - at)),
+        }
+    }
+    let pages: Vec<usize> = spans.iter().flat_map(|&(at, len)| at / 4096..(at + len).div_ceil(4096)).collect();
+    IN_PLACE_NOTED[0].fetch_add(spans.len() as u64, Ordering::Relaxed);
+    IN_PLACE_NOTED[1].fetch_add(spans.iter().map(|s| s.1 as u64).sum(), Ordering::Relaxed);
+    crate::watch::landed_beside(&pages, &spans);
+}
+
 fn read_backs(list: &HostList) {
+    note_in_place_writes(list);
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
@@ -6329,7 +6363,7 @@ impl Host {
         // (`VICTORY_WC_NO_BACK`), as with `HostList::defer_gpu_write`.
         if crate::wc::no_back() {
             picked.written.retain(|(shadow, at, len)| {
-                let keep = !crate::wc::skip_back(*at, *len, shadow.carded(), shadow.watched_known());
+                let keep = !(crate::wc::skip_back(*at, *len, shadow.carded(), shadow.watched_known()) && shadow.wc_exclusive(*at, *len));
                 if !keep {
                     shadow.card_owns(*at, *len);
                 }
@@ -6338,8 +6372,25 @@ impl Host {
         }
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
+            // In place: noted as written once the first list has run (a
+            // submission's lists finish together for this purpose).
+            if shadow.in_place()
+                && let Some(first) = runs.first()
+            {
+                first.defer_in_place_written(*at, *len);
+            }
         }
-        let declared = declared_writes(runs);
+        let mut declared = declared_writes(runs);
+        // Write-combined ranges another host copy now reads (`crate::wc`):
+        // declared written by this submission, so the card's compare lands
+        // what shaders left there since.
+        for (shadow, from, to) in crate::wc::take_flush() {
+            shadow.writing(from, to - from);
+            match declared.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, &shadow)) {
+                Some((_, ranges)) => ranges.push((from, to)),
+                None => declared.push((shadow, vec![(from, to)])),
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if crate::gpu_write_journal::enabled() {
             let ranges = declared.iter().flat_map(|(_, ranges)| ranges.iter().copied())
@@ -7565,6 +7616,7 @@ impl HostList {
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
         crate::inplace::section_cpu_step(src as usize, len);
         crate::inplace::section_cpu_step(dst as usize, len);
+        crate::wc::claim(src as usize, src as usize + len, None);
         let mut deferred = self.deferred();
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
@@ -7590,6 +7642,7 @@ impl HostList {
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
         crate::inplace::section_cpu_step(src as usize, len);
+        crate::wc::claim(src as usize, src as usize + len, None);
         self.deferred()
             .copies
             .push(Step::Fill(dst as usize, src as usize, len, None));
@@ -7614,6 +7667,7 @@ impl HostList {
     /// title heap's address, and the slot) shows.
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
         crate::inplace::section_cpu_step(src as usize, len);
+        crate::wc::claim(src as usize, src as usize + len, None);
         self.deferred()
             .copies
             .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
@@ -7623,6 +7677,7 @@ impl HostList {
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
         crate::inplace::section_cpu_step(src as usize, len);
+        crate::wc::claim(src as usize, src as usize + len, None);
         let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
         self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
     }
@@ -7658,7 +7713,7 @@ impl HostList {
     ) {
         // Into write-combined title memory: the card keeps it, nothing is
         // declared (`VICTORY_WC_NO_BACK`).
-        if crate::wc::skip_back(address, len, shadow.carded(), shadow.watched_known()) {
+        if crate::wc::skip_back(address, len, shadow.carded(), shadow.watched_known()) && shadow.wc_exclusive(address, len) {
             shadow.card_owns(address, len);
             return;
         }
@@ -7673,6 +7728,15 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
+    /// Shaders of the list may write `[address, address + len)` of title
+    /// memory in place: noted as written once the list has run
+    /// ([`note_in_place_writes`]).
+    pub(crate) fn defer_in_place_written(&self, address: usize, len: usize) {
+        if len != 0 {
+            self.deferred().in_place_written.push((address, address + len));
+        }
+    }
+
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }

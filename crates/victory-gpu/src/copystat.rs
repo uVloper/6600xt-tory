@@ -898,6 +898,11 @@ fn log_memory() {
         mb(crate::gpuro::TRIMMED[1].load(Relaxed)),
     );
     tracing::info!(
+        "coherence between host copies since the start: in-place writes noted for the other copies after their list ran: {} ranges {:.0} MB",
+        crate::host::IN_PLACE_NOTED[0].load(Relaxed),
+        mb(crate::host::IN_PLACE_NOTED[1].load(Relaxed)),
+    );
+    tracing::info!(
         "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \
          left to commit); host copies of title memory: {} alive {:.0} MB, of them {} windows \
          outside buffers {:.0} MB; snapshot buffers kept: {} committing {:.0} MB; staging of \

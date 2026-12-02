@@ -112,6 +112,9 @@ pub(crate) struct Shadow {
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
     section_backed: bool,
+    /// Another host copy read what this one owned (`crate::wc::claim`):
+    /// its shaders' writes are copied back again from now on.
+    wc_revoked: std::sync::atomic::AtomicBool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3857,6 +3860,7 @@ impl Shadow {
             pending: Mutex::default(),
             flights: Mutex::default(),
             card_owned: Mutex::default(),
+            wc_revoked: Default::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
             kept: Mutex::default(),
@@ -3895,11 +3899,13 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
-        // compare, nothing to copy back, and no wait on its account.
-        // shortcut: another host copy of the same bytes (a title buffer
-        // inside this one with a copy of its own, a texture in it) is not
-        // told: the card's writes are not seen by write watching.
+        // compare, nothing to copy back, and no wait on its account. The
+        // other host copies of the same bytes (a title buffer inside this
+        // one with a copy of its own, a texture in it, another view of the
+        // pages) are told once the list has run: the card's writes are not
+        // seen by write watching (`HostList::defer_in_place_written`).
         if self.place.is_some() {
+            list.defer_in_place_written(address as usize, len.min(self.left(address)) as usize);
             return;
         }
         let len = len.min(self.left(address));
@@ -5071,6 +5077,20 @@ impl Shadow {
         self.card.is_some()
     }
 
+    /// Whether shaders' writes to `[address, address + len)` may stay on
+    /// this copy's card side (`VICTORY_WC_NO_BACK`): it was never revoked,
+    /// and no other host copy holds any of that memory now.
+    pub(crate) fn wc_exclusive(&self, address: usize, len: usize) -> bool {
+        !self.wc_revoked.load(Ordering::Relaxed) && !others_overlap(self, address as u64, address.saturating_add(len) as u64)
+    }
+
+    /// Revokes the copy's ownership of write-combined ranges; whether it
+    /// was revoked already.
+    pub(crate) fn wc_revoke(&self) -> bool {
+        self.card_owned.lock().unwrap_or_else(|e| e.into_inner()).remove(0, usize::MAX);
+        self.wc_revoked.swap(true, Ordering::Relaxed)
+    }
+
     /// Whether the memory behind the copy is write-watched, by the kernel
     /// or the guards, as of its last refresh (not before the first).
     pub(crate) fn watched_known(&self) -> bool {
@@ -5081,13 +5101,14 @@ impl Shadow {
     /// (`VICTORY_WC_NO_BACK`, [`crate::wc::skip_back`]): the copy holds the
     /// newest bytes there from now on (see [`Shadow::update`]). Ported from
     /// eikkapine/victory-amd (`Shadow::card_owns`, GPL-3.0).
-    pub(crate) fn card_owns(&self, address: usize, len: usize) {
+    pub(crate) fn card_owns(self: &Arc<Self>, address: usize, len: usize) {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return;
         }
         self.card_owned.lock().unwrap_or_else(|e| e.into_inner()).add(from, to);
+        crate::wc::own(self, from, to);
         // Title memory there holds older bytes than the card: a refresh of a
         // part the CPU wrote sends up only the dwords it changed, not the
         // part whole over what shaders wrote beside them (the CPU's side
@@ -6191,10 +6212,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
         if let Some(placed) = crate::inplace::place_section_for(key.0, len, false) {
+            crate::wc::claim(key.0 as usize, (key.0 + len) as usize, None);
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+            crate::wc::claim(key.0 as usize, (key.0 + len) as usize, None);
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
@@ -6243,6 +6266,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         if shadow.card.is_some() {
             CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
         }
+        crate::wc::claim(key.0 as usize, (key.0 + len) as usize, Some(&*shadow));
         entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
@@ -6508,6 +6532,36 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
+/// Whether a host copy other than `this` holds any of title memory
+/// `[from, to)` now: a title buffer's copy, a window, an exact copy, or a
+/// texture's staging (`crate::wc`). Title buffers are looked for among the
+/// 512 that start below `to`, as `in_place_let_go` does.
+pub(crate) fn others_overlap(this: &Shadow, from: u64, to: u64) -> bool {
+    if from >= to {
+        return false;
+    }
+    let other = |s: &Arc<Shadow>| !std::ptr::eq(&**s, this) && s.start < to && s.start + s.len > from;
+    {
+        let map = buffers_read();
+        if map.range(..(to, 0)).rev().take(512).filter_map(|(_, e)| e.shadow.as_ref()).any(other) {
+            return true;
+        }
+    }
+    {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if loose.range((from.saturating_sub(WINDOW), 0)..(to, 0)).map(|(_, s)| s).any(other) {
+            return true;
+        }
+    }
+    {
+        let exact = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        if exact.1.range((from.saturating_sub(64 << 20), 0)..(to, 0)).map(|(_, (s, _))| s).any(other) {
+            return true;
+        }
+    }
+    crate::texture::staged_overlaps(from as usize, to as usize)
+}
+
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
@@ -6642,6 +6696,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         .or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
+        crate::wc::claim(start as usize, (start + len) as usize, Some(&*shadow));
         map.insert((start, len), shadow.clone());
         remember();
         return Some(shadow);
@@ -6656,6 +6711,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         shadow.mapped = true;
         let shadow = Arc::new(shadow);
         note(&shadow);
+        crate::wc::claim(start as usize, (start + len) as usize, Some(&*shadow));
         map.insert((start, len), shadow.clone());
         remember();
         return Some(shadow);
@@ -6694,6 +6750,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
     }
     note(&shadow);
+    crate::wc::claim(start as usize, (start + len) as usize, Some(&*shadow));
     map.insert((start, len), shadow.clone());
     remember();
     Some(shadow)
@@ -6792,6 +6849,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    crate::wc::claim(address as usize, (address + len) as usize, Some(&*shadow));
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
