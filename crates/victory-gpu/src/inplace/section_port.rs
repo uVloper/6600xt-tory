@@ -138,6 +138,34 @@ fn mode() -> u8 {
     })
 }
 
+/// The lowest and highest title address any region was handed out at
+/// (0, 0: none), for a look without a lock on paths that run thousands of
+/// times a frame ([`cpu_step`]). Only widened.
+static BOUNDS: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
+
+fn widen(at: u64, len: u64) {
+    BOUNDS[0].fetch_min(at, Ordering::Relaxed);
+    BOUNDS[1].fetch_max(at.saturating_add(len), Ordering::Relaxed);
+}
+
+/// Since the start: CPU steps of ours at submission (fills of upload memory
+/// and constants, the title's buffer copies done on the CPU) whose title
+/// memory lies within the bounds of in-place regions, and their bytes. With
+/// `VICTORY_SECTION_PORT_ASYNC=1` such a step may read bytes a submission
+/// still in the air is writing (the assumption eikkapine/victory-amd makes
+/// for its renderer port #1, and counts the same way).
+static CPU_STEPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A CPU step of ours reads or writes `[at, at + len)` of title memory at
+/// submission: counted if it may touch in-place memory.
+pub(super) fn cpu_step(at: usize, len: usize) {
+    let (at, len) = (at as u64, len as u64);
+    if len != 0 && at < BOUNDS[1].load(Ordering::Relaxed) && at.saturating_add(len) > BOUNDS[0].load(Ordering::Relaxed) {
+        CPU_STEPS[0].fetch_add(1, Ordering::Relaxed);
+        CPU_STEPS[1].fetch_add(len, Ordering::Relaxed);
+    }
+}
+
 /// Since the start: requests answered by an existing region's buffer, and
 /// regions opened grown past the request.
 static REGION_HITS: AtomicU64 = AtomicU64::new(0);
@@ -268,6 +296,7 @@ pub(super) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             // SAFETY: the registry holds a live resource.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() }.checked_add(bias)?;
             count_view(window, len);
+            widen(lo, bytes);
             REGION_HITS.fetch_add(1, Ordering::Relaxed);
             return Some(Placed { buffer, heap, gpu, bias, section_backed: true });
         }
@@ -321,7 +350,10 @@ pub(super) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         rejected(3); return None;
     }
     let used = live.iter().fold(0u64, |n, r| n.saturating_add(r.bytes));
-    if used.saturating_add(bytes) > budget() || crate::residency::critical_commit() {
+    // The system's commit alone: a region adds none (the title's pages are
+    // committed already) and replaces copies in the card's share of the
+    // PC's memory, so that share's pressure is no reason to refuse it.
+    if used.saturating_add(bytes) > budget() || crate::residency::commit_short() {
         rejected(4); return None;
     }
     // Reserve the bookkeeping slot before mapping. Error paths can then
@@ -367,6 +399,7 @@ pub(super) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     region.heap = Some(heap.clone());
     live.push(region);
     count_view(window, len);
+    widen(lo, bytes);
     let n = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 16 || n.is_power_of_two() {
         tracing::info!(n, start = format_args!("{start:#x}"), bytes, section_id, mapping_generation = run.generation, pinned_mib = (used + bytes) >> 20,
@@ -409,6 +442,8 @@ pub(super) fn sweep() {
             reused_views = REUSED.load(Ordering::Relaxed),
             reused_logical_mib = REUSED_BYTES.load(Ordering::Relaxed) >> 20,
             region_hits = REGION_HITS.load(Ordering::Relaxed),
+            cpu_steps_in_bounds = CPU_STEPS[0].load(Ordering::Relaxed),
+            cpu_step_mib = CPU_STEPS[1].load(Ordering::Relaxed) >> 20,
             regions_grown = REGIONS_GROWN.load(Ordering::Relaxed),
             alias_limit = ALIAS_LIMIT.load(Ordering::Relaxed),
             "section port lifetime census");

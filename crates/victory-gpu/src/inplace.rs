@@ -148,6 +148,14 @@ pub(crate) fn section_touches(at: u64, len: u64) -> bool {
     section_port::touches(at, len)
 }
 
+/// A CPU step of ours at submission touches `[at, at + len)` of title
+/// memory (`section_port::cpu_step`: counted when it may be in place).
+pub(crate) fn section_cpu_step(at: usize, len: usize) {
+    if section_port::enabled() {
+        section_port::cpu_step(at, len);
+    }
+}
+
 pub(crate) fn sweep_sections() {
     section_port::sweep();
 }
