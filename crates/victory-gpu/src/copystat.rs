@@ -709,41 +709,59 @@ fn log_memory_map() {
             )
         })
         .collect();
-    // Write-combined allocations by whose they are: a CPU mapping of a
-    // buffer of ours (`crate::cpumap`), and else by their whole size.
+    // Attribute bytes by actual interval intersection, not by the first
+    // address of a region. Inspect all committed regions: the requested
+    // CUSTOM L0 CPU property is WRITE_BACK, not WRITE_COMBINE, and the
+    // general map's categories can hide mappings by type or size.
+    let mappings = crate::cpumap::ranges();
+    let mut registered = [0u64; 3];
+    for &(lo, hi, k) in &mappings {
+        registered[usize::from(k).min(2)] += hi.saturating_sub(lo) as u64;
+    }
+    let mut first = 0;
     let mut ours = [0u64; 3];
-    let mut theirs: HashMap<usize, (u64, u64)> = HashMap::new();
-    for r in regions.iter().filter(|r| r.3 && kind(r) == 5) {
-        match crate::cpumap::owner(r.1) {
-            Some(k) => ours[usize::from(k).min(2)] += r.2 as u64,
-            None => {
-                let e = theirs.entry(whole.get(&r.0).copied().unwrap_or(0)).or_default();
+    let mut other_protection = [0u64; 3];
+    let mut wc_total = 0u64;
+    let mut unmatched: HashMap<usize, (u64, u64)> = HashMap::new();
+    for r in regions.iter().filter(|r| r.3) {
+        let matched = crate::cpumap::overlap(
+            &mappings, &mut first, r.1, r.1.saturating_add(r.2),
+        );
+        if r.5 & PAGE_WRITECOMBINE != 0 {
+            wc_total += r.2 as u64;
+            for i in 0..3 {
+                ours[i] += matched[i];
+            }
+            let rest = (r.2 as u64).saturating_sub(matched.iter().sum::<u64>());
+            if rest != 0 {
+                let e = unmatched.entry(whole.get(&r.0).copied().unwrap_or(0)).or_default();
                 e.0 += 1;
-                e.1 += r.2 as u64;
+                e.1 += rest;
+            }
+        } else {
+            for i in 0..3 {
+                other_protection[i] += matched[i];
             }
         }
     }
-    let mut theirs: Vec<(usize, (u64, u64))> = theirs.into_iter().collect();
-    theirs.sort_by_key(|t| std::cmp::Reverse(t.1.1));
-    let not_ours: u64 = theirs.iter().map(|t| t.1.1).sum();
+    let mut unmatched: Vec<(usize, (u64, u64))> = unmatched.into_iter().collect();
+    unmatched.sort_by_key(|t| std::cmp::Reverse(t.1.1));
+    let unknown: u64 = unmatched.iter().map(|t| t.1.1).sum();
     tracing::info!(
-        "memory map, write-combined by owner (committed): ours {} MB ({} upload {} MB, {} {} MB, {} {} MB); not \
-         a mapping of ours {} MB, by allocation size: {}",
+        "memory map, write-combined by owner (all committed regions; payload intersection): total {} MB, ours {} MB, unmatched {} MB; by allocation size: {}",
+        wc_total >> 20,
         ours.iter().sum::<u64>() >> 20,
-        crate::cpumap::KINDS[0],
-        ours[0] >> 20,
-        crate::cpumap::KINDS[1],
-        ours[1] >> 20,
-        crate::cpumap::KINDS[2],
-        ours[2] >> 20,
-        not_ours >> 20,
-        theirs
-            .iter()
-            .take(12)
+        unknown >> 20,
+        unmatched.iter().take(12)
             .map(|(size, (n, bytes))| format!("{n} regions of {:.2} MB allocations: {} MB", *size as f64 / (1 << 20) as f64, bytes >> 20))
-            .collect::<Vec<_>>()
-            .join("; ")
+            .collect::<Vec<_>>().join("; ")
     );
+    for i in 0..3 {
+        tracing::info!(
+            "memory map, CPU mapping coverage: {} registered {} MB, committed write-combined {} MB, committed other protection {} MB",
+            crate::cpumap::KINDS[i], registered[i] >> 20, ours[i] >> 20, other_protection[i] >> 20,
+        );
+    }
     tracing::info!(
         "memory map, other private allocations by size, the {} biggest groups of {} (committed): {}",
         biggest.len(),
@@ -855,7 +873,7 @@ fn log_memory() {
          asked for in each; staging buffers of unchanged textures that gave their memory back: {} \
          {:.0} MB, of them taken again {} (VICTORY_STAGING_RELEASE); copies of title buffers let go as \
          idle: {} {:.0} MB (VICTORY_BUFFER_SWEEP); windows over memory the title freed: {} {:.0} MB, \
-         slots made null for them {} (VICTORY_FREED_WINDOWS); snapshots: {} granules of 64 KiB committed \
+         slots made null for them {} (VICTORY_FREED_WINDOWS); snapshots: {} granules of {} KiB committed \
          ({:.0} MB), {} commits refused, {} waits for commit; declared GPU writes cut as memory the GPU only \
          reads: {} {:.0} MB, repeats included (VICTORY_GPURO_SPLIT)",
         windows[0],
@@ -872,6 +890,7 @@ fn log_memory() {
         mb(crate::shadow::FREED[1].load(Relaxed)),
         crate::shadow::FREED[2].load(Relaxed),
         crate::shadow::SNAPSHOT_COMMITS[0].load(Relaxed),
+        crate::shadow::snapshot_granule() >> 10,
         mb(crate::shadow::SNAPSHOT_COMMITS[1].load(Relaxed)),
         crate::shadow::SNAPSHOT_COMMITS[2].load(Relaxed),
         crate::shadow::SNAPSHOT_COMMITS[3].load(Relaxed),

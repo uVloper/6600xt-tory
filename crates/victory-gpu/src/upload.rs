@@ -88,6 +88,11 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
 }
 
 impl Upload {
+    #[cfg(test)]
+    pub(crate) fn test_heap(len: usize) -> Self {
+        Self(Kind::Heap(vec![0; len]))
+    }
+
     pub(crate) fn new(len: usize) -> Option<Upload> {
         if !low() {
             return Some(Upload(Kind::Heap(vec![0; len])));

@@ -31,6 +31,10 @@ try {
     if ($FrameProbe) {
         $env:VICTORY_FRAME_PROBE = Join-Path $run 'frame-probe.csv'
     }
+    # Record the effective environment after play-s merges the profiles.
+    Get-ChildItem Env: | Where-Object { $_.Name -match "^(VICTORY|MIMALLOC)_" -or $_.Name -eq "RUST_BACKTRACE" } |
+        Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" } |
+        Set-Content -LiteralPath (Join-Path $run "effective-settings.txt") -Encoding UTF8
     Write-Sample
     $started = [DateTimeOffset]::UtcNow
     $process = Start-Process -FilePath $Program -ArgumentList $Arguments -NoNewWindow -PassThru `

@@ -41,6 +41,8 @@ pub mod frame;
 mod book;
 #[cfg(windows)]
 mod gpuro;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod gpu_write_journal;
 #[cfg(windows)]
 mod heap_accounting;
 #[cfg(windows)]
@@ -102,6 +104,19 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+
+/// Notify the renderer of host allocation pressure from a non-rendering
+/// subsystem. No waits, GPU calls or resource destruction on this thread.
+#[cfg(windows)]
+pub fn host_allocation_failed() {
+    residency::external_allocation_failure();
+}
+
+/// Advisory streaming admission limit based on the last renderer sample.
+#[cfg(windows)]
+pub fn host_streaming_budget(configured: u64) -> u64 {
+    residency::streaming_budget(configured)
+}
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

@@ -325,7 +325,20 @@ pub(crate) fn log(frames: f64) {
 }
 
 /// Declared writes, per copy, and those of `picked`.
-pub(crate) fn with(mut back: Vec<(Arc<Shadow>, Vec<(usize, usize)>)>, picked: &[Range]) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+pub(crate) fn with(back: Vec<(Arc<Shadow>, Vec<(usize, usize)>)>, picked: &[Range]) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let indexed = *ON.get_or_init(|| std::env::var_os("VICTORY_V2_RENDERER").is_some_and(|v| v == "1")
+        || std::env::var_os("VICTORY_INDEX_PICKED_WRITES").is_some_and(|v| v == "1"));
+    if indexed && !picked.is_empty() && back.len().saturating_add(picked.len()) >= 64 {
+        return with_indexed(back, picked);
+    }
+    with_linear(back, picked)
+}
+
+type Group<T> = (Arc<T>, Vec<(usize, usize)>);
+type Pick<T> = (Arc<T>, usize, usize);
+
+fn with_linear<T>(mut back: Vec<Group<T>>, picked: &[Pick<T>]) -> Vec<Group<T>> {
     for (copy, at, len) in picked {
         let range = (*at, *at + *len);
         match back.iter_mut().find(|b| Arc::ptr_eq(&b.0, copy)) {
@@ -337,9 +350,50 @@ pub(crate) fn with(mut back: Vec<(Arc<Shadow>, Vec<(usize, usize)>)>, picked: &[
     back
 }
 
+// Keep the first group for each live Arc, and preserve original ordering.
+// Do not union ranges: exact declarations are also used by fence tracking.
+fn with_indexed<T>(mut back: Vec<Group<T>>, picked: &[Pick<T>]) -> Vec<Group<T>> {
+    use std::collections::{HashMap, HashSet};
+    let mut places = HashMap::<usize, usize>::new();
+    let mut seen = HashSet::<(usize, usize, usize)>::new();
+    for (i, (copy, ranges)) in back.iter().enumerate() {
+        let key = Arc::as_ptr(copy) as usize;
+        if let std::collections::hash_map::Entry::Vacant(entry) = places.entry(key) {
+            entry.insert(i);
+            seen.extend(ranges.iter().map(|&(a, b)| (key, a, b)));
+        }
+    }
+    for (copy, at, len) in picked {
+        let key = Arc::as_ptr(copy) as usize;
+        let end = *at + *len;
+        if !seen.insert((key, *at, end)) { continue; }
+        let i = *places.entry(key).or_insert_with(|| {
+            back.push((copy.clone(), Vec::new()));
+            back.len() - 1
+        });
+        back[i].1.push((*at, end));
+    }
+    back
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_matches_linear_including_duplicate_groups_and_order() {
+        let copies: Vec<_> = (0..80).map(Arc::new).collect();
+        let mut back = vec![(copies[1].clone(), vec![(0, 8)]), (copies[1].clone(), vec![(9, 10)])];
+        back.extend(copies.iter().skip(2).take(40).map(|c| (c.clone(), vec![(4, 8)])));
+        let picked: Vec<_> = (0..5000).map(|i| (copies[(i * 17) % 80].clone(), i % 21, i % 8)).collect();
+        let expected = with_linear(back.clone(), &picked);
+        let actual = with_indexed(back, &picked);
+        assert_eq!(actual.len(), expected.len());
+        for ((a, ar), (b, br)) in actual.iter().zip(&expected) {
+            assert!(Arc::ptr_eq(a, b));
+            assert_eq!(ar, br);
+        }
+    }
 
     fn state(sizes: &[u64]) -> State {
         let mut state = State::default();

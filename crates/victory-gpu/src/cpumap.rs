@@ -40,11 +40,61 @@ pub(crate) fn mapped(resource: &ID3D12Resource, data: *mut u8, size: u64, kind: 
     }
 }
 
-/// The kind of the mapping of ours that holds `address`, if one does.
-pub(crate) fn owner(address: usize) -> Option<u8> {
+/// A point-in-time copy of the registered CPU mappings, sorted by address.
+/// The map lock is not held during the VirtualQuery walk or attribution.
+pub(crate) fn ranges() -> Vec<(usize, usize, u8)> {
     let maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
-    let (&at, &(size, kind)) = maps.range(..=address).next_back()?;
-    (address < at.saturating_add(size.max(1))).then_some(kind)
+    maps.iter()
+        .map(|(&at, &(size, kind))| (at, at.saturating_add(size.max(1)), kind))
+        .collect()
+}
+
+/// Count the intersection of a committed region with registered payloads.
+/// `first` advances as regions are visited in increasing address order.
+/// Overlapping registrations are counted at most once.
+pub(crate) fn overlap(
+    mappings: &[(usize, usize, u8)],
+    first: &mut usize,
+    start: usize,
+    end: usize,
+) -> [u64; 3] {
+    while *first < mappings.len() && mappings[*first].1 <= start {
+        *first += 1;
+    }
+    let mut bytes = [0u64; 3];
+    let mut cursor = start;
+    for &(lo, hi, kind) in &mappings[*first..] {
+        if lo >= end || cursor >= end {
+            break;
+        }
+        let from = cursor.max(lo);
+        let to = end.min(hi);
+        if from < to {
+            bytes[usize::from(kind).min(2)] += (to - from) as u64;
+            cursor = to;
+        }
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overlap;
+
+    #[test]
+    fn partial_region_and_multiple_mappings() {
+        let maps = [(20, 40, 0), (60, 80, 1), (80, 110, 2)];
+        let mut first = 0;
+        assert_eq!(overlap(&maps, &mut first, 10, 100), [20, 20, 20]);
+        assert_eq!(overlap(&maps, &mut first, 100, 120), [0, 0, 10]);
+    }
+
+    #[test]
+    fn overlapping_mappings_are_not_double_counted() {
+        let maps = [(20, 50, 0), (30, 70, 1)];
+        let mut first = 0;
+        assert_eq!(overlap(&maps, &mut first, 10, 80), [30, 20, 0]);
+    }
 }
 
 #[repr(C)]

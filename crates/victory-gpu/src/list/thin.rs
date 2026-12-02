@@ -64,6 +64,9 @@ pub(crate) fn wanted() -> bool {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    // Own uploads until their chunk is handed over. Never encode owning
+    // raw pointers in the stream: Reset/Release may discard that stream.
+    uploads: Vec<Upload>,
     closed: bool,
     submitted: bool,
 }
@@ -84,6 +87,7 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.uploads.clear();
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -136,11 +140,14 @@ impl Front {
             return;
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
-        let words = std::mem::replace(&mut self.words, fresh);
+        let chunk = Chunk {
+            words: std::mem::replace(&mut self.words, fresh),
+            uploads: std::mem::take(&mut self.uploads),
+        };
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
+            inner.chunks.push_back(chunk);
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
@@ -166,6 +173,9 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+// Only empty back wrappers, not host command allocators, belong here.
+const BACKS_MOST: usize = 1024;
+static BACKS_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle.
@@ -187,9 +197,14 @@ pub(crate) struct Recording {
     abandoned: AtomicBool,
 }
 
+struct Chunk {
+    words: Vec<u64>,
+    uploads: Vec<Upload>,
+}
+
 #[derive(Default)]
 struct Inner {
-    chunks: VecDeque<Vec<u64>>,
+    chunks: VecDeque<Chunk>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
@@ -243,11 +258,20 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let Chunk { words, uploads } = chunk;
+            let (calls, closed) = translate(back, &words, || self.abandoned.load(Acquire));
+            // RESET in the first chunk must run before these uploads become
+            // part of the back list. Keep them owned throughout translation;
+            // transfer before publishing done or allowing queue detachment.
+            if !uploads.is_empty() {
+                // SAFETY: this back is private to the translating recording.
+                let target = unsafe { &(*back.cast::<List>()).uploads };
+                held(target).extend(uploads);
+            }
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
-            inner.kept.push(chunk);
+            inner.kept.push(words);
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
@@ -265,14 +289,36 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        // Unprocessed chunks own their uploads; dropping them frees the
+        // blocks exactly once. Do not allocate another collection here.
+        inner.chunks.clear();
+        give_back(std::mem::take(&mut inner.kept));
         if inner.back != 0 {
             if !inner.closed {
-                // Left in the middle.
                 STATS[3].fetch_add(1, Relaxed);
-                super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            // The last Recording Arc is gone. Jobs that were unfolded own
+            // detached host lists independently. Unsubmitted native work
+            // must not sit in BACKS with its descriptor slots and uploads.
+            let back = inner.back;
+            held(&super::VALUE_WAITS).retain(|&(list, _)| list != back);
+            // SAFETY: back_list created this Box and the recording exclusively
+            // owns it; no queue still borrows it after the final Arc drops.
+            let list = unsafe { &*(back as *const List) };
+            let reusable = inner.closed && !self.abandoned.load(Acquire)
+                && list.host.is_none() && list.earlier.is_empty()
+                && list.gate.is_empty() && held(&list.uploads).is_empty();
+            if reusable {
+                let mut backs = held(&BACKS);
+                if backs.len() < BACKS_MOST {
+                    backs.push(back);
+                    return;
+                }
+            }
+            BACKS_DROPPED.fetch_add(1, Relaxed);
+            // No GPU work remains in this wrapper; detached work has its
+            // own lifetime. Do not Close an abandoned open list just to drop it.
+            drop(unsafe { Box::from_raw(back as *mut List) });
         }
     }
 }
@@ -357,6 +403,9 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    tracing::info!(idle_back_wrappers = held(&BACKS).len(),
+        discarded_back_wrappers = BACKS_DROPPED.load(Relaxed),
+        "V2 thin recording ownership");
 }
 
 #[inline]
@@ -454,7 +503,7 @@ const fn after(n: u64) -> u64 {
 }
 const RESET: u64 = after(0);
 const CLOSE: u64 = after(1);
-const UPLOAD: u64 = after(2);
+// after(2) was the owning raw-pointer UPLOAD opcode; deliberately unused.
 const BARRIER: u64 = after(3);
 const BARRIER_GROUPS: u64 = after(4);
 const VIEWPORTS: u64 = after(5);
@@ -538,7 +587,7 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     let start = block.start();
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let place = unsafe { start.add(start.align_offset(align)) };
-    front.put(UPLOAD, &[Box::into_raw(Box::new(block)) as u64]);
+    front.uploads.push(block);
     place
 }
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
@@ -690,14 +739,6 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         calls += 1;
         if calls % 64 == 0 {
             skip = left();
-        }
-        if op == UPLOAD {
-            // SAFETY: made by `allocate_upload`, named once.
-            let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
-            // SAFETY: a list of ours.
-            let uploads = unsafe { &(*list.cast::<List>()).uploads };
-            held(uploads).push(block);
-            continue;
         }
         if skip && op != CLOSE && op != RESET {
             continue;
@@ -897,6 +938,19 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 3) }, [7, 8, 9]);
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
+    }
+
+    #[test]
+    fn abandoned_front_releases_pending_uploads() {
+        let mut f = Front::default();
+        let recording = Arc::new(Recording::new(0));
+        f.recording = Some(recording.clone());
+        f.uploads.push(Upload::test_heap(64));
+        f.put(RESET, &[0]);
+        f.leave();
+        assert!(f.uploads.is_empty());
+        assert!(f.words.is_empty());
+        assert!(recording.abandoned.load(Acquire));
     }
 
     /// A view's record is the one at the call, also if its slot is written

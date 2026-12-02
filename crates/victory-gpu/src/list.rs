@@ -122,6 +122,9 @@ struct List {
     host: Option<crate::host::HostList>,
     #[cfg(windows)]
     records_on_host: bool,
+    /// The current recording's host ownership has already moved to a flight.
+    #[cfg(windows)]
+    detached_once: bool,
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -218,15 +221,66 @@ fn recording_host<'a>(this: This) -> Option<&'a crate::host::HostList> {
     }
 }
 
+/// Resources named by a recording, independent of any single native part.
+#[cfg(windows)]
+struct RecordingResources {
+    state: crate::draw::State,
+    _uploads: Vec<Upload>,
+}
+
+/// Most lists have just one part: do not allocate an Arc on that hot path.
+/// A cut recording instead shares one owner across every native part.
+#[cfg(windows)]
+enum RecordingOwner {
+    Single(RecordingResources),
+    Shared(std::sync::Arc<RecordingResources>),
+}
+
+#[cfg(windows)]
+impl RecordingOwner {
+    fn release_tables(&mut self) {
+        let resources = match self {
+            Self::Single(resources) => Some(resources),
+            Self::Shared(resources) => std::sync::Arc::get_mut(resources),
+        };
+        // Only the final owner may return the tables early. Other owners
+        // can still belong to held jobs, flights, or the retirement lag.
+        if let Some(resources) = resources {
+            resources.state.detached_tables_done();
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn cut_recording_resources_survive_out_of_order_part_drop() {
+    use std::sync::Arc;
+    let shared = Arc::new(RecordingResources {
+        state: Default::default(),
+        _uploads: Vec::new(),
+    });
+    let mut first = RecordingOwner::Shared(shared.clone());
+    let mut last = RecordingOwner::Shared(shared.clone());
+    // Last part can be discarded while the first is still owned by a flight.
+    last.release_tables();
+    drop(last);
+    assert_eq!(Arc::strong_count(&shared), 2);
+    drop(shared);
+    let RecordingOwner::Shared(resources) = &mut first else { unreachable!() };
+    assert!(Arc::get_mut(resources).is_some());
+    first.release_tables();
+    // The only remaining owner may now return tables; this empty state also
+    // exercises idempotent release without a D3D12 device.
+    first.release_tables();
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
-/// With it go the upload memory and the dynamic descriptor slots its
-/// commands name, kept until it has run.
+/// Its recording resources remain owned by every part until retirement.
 #[cfg(windows)]
 pub(crate) struct Detached {
     host: crate::host::HostList,
-    _uploads: Vec<Upload>,
-    _state: crate::draw::State,
+    owner: RecordingOwner,
 }
 
 #[cfg(windows)]
@@ -235,10 +289,10 @@ impl Detached {
         &self.host
     }
 
-    /// Releases this list's dynamic descriptor slots once its GPU submission
-    /// has completed, without waiting for the full `bury_lag` allocator delay.
+    /// Releases this recording's dynamic slots once its last native part
+    /// has completed and all other part owners have retired.
     pub(crate) fn release_tables(&mut self) {
-        self._state.tables_done();
+        self.owner.release_tables();
     }
 }
 
@@ -385,10 +439,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        // The descriptor slots and the upload memory its commands named.
-        drop(_state);
-        drop(_uploads);
+    for (i, Detached { host, owner }) in lists.into_iter().enumerate() {
+        // Other parts of a cut recording may still hold these resources.
+        drop(owner);
         let (most, _) = idle_limit();
         if !ran.contains(&i) {
             LISTS_LET_GO[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -490,13 +543,26 @@ pub(crate) fn cut_list(this: This) -> bool {
 #[cfg(windows)]
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
+/// Counts an already-detached recording named in another submission. This
+/// is a correctness diagnostic, not a replay implementation. Empty lists
+/// that never materialized a native list do not increment the counter.
+#[cfg(windows)]
+fn missing_detached_recording() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MISSING: AtomicU64 = AtomicU64::new(0);
+    let n = MISSING.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(missing_recordings = n,
+            "V2 command recording resubmitted after detachment; native work not available");
+    }
+}
+
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// until its next recording requests a host list, as [`detach`] does.
 /// What comes back is in the order the queue runs it: a
 /// new entry starts at every part that has waits; host lists without
-/// waits join the entry before them. The list's upload memory and draw
-/// state (its dynamic descriptor slots) go with its last part, which runs
-/// last.
+/// waits join the entry before them. Every part shares the recording's
+/// upload memory and draw state (including dynamic descriptor slots).
 /// shortcut: a list the submission names a second time runs again only if
 /// it has one part and that part is in the entry being filled; otherwise
 /// the second naming is dropped (logged once).
@@ -526,34 +592,30 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(host) = list.host.take() else {
+            if list.detached_once { missing_detached_recording(); }
             continue;
         };
+        list.detached_once = true;
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
         let single = earlier.is_empty() && gate.is_empty();
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
-            .into_iter()
-            .map(|part| {
-                (
-                    part.waits,
-                    Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: Default::default(),
-                    },
-                )
-            })
-            .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: state,
-            },
-        ));
+        let resources = RecordingResources { _uploads: uploads, state };
+        let mut pieces = Vec::with_capacity(earlier.len() + 1);
+        let owner = if earlier.is_empty() {
+            RecordingOwner::Single(resources)
+        } else {
+            let shared = std::sync::Arc::new(resources);
+            for part in earlier {
+                pieces.push((part.waits, Detached {
+                    host: part.host,
+                    owner: RecordingOwner::Shared(shared.clone()),
+                }));
+            }
+            RecordingOwner::Shared(shared)
+        };
+        pieces.push((gate, Detached { host, owner }));
         let mut last = None;
         for (waits, detached) in pieces {
             if !waits.is_empty() {
@@ -593,8 +655,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
             let Some(host) = (*list).host.take() else {
+                if (*list).detached_once { missing_detached_recording(); }
                 continue;
             };
+            (*list).detached_once = true;
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
@@ -606,8 +670,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             this,
             Detached {
                 host,
-                _uploads: uploads,
-                _state: state,
+                owner: RecordingOwner::Single(RecordingResources { _uploads: uploads, state }),
             },
         ));
     }
@@ -717,6 +780,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         #[cfg(windows)]
         records_on_host: !thin,
         #[cfg(windows)]
+        detached_once: false,
+        #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
@@ -785,6 +850,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.detached_once = false;
         list.earlier.clear();
         list.gate.clear();
         if let Some(host) = list.host.as_ref() {

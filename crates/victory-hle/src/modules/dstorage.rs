@@ -12,7 +12,7 @@
 //! console's hardware runs them: in parallel, started in queue order,
 //! queues served by weighted round robin over their priorities (about 10x
 //! per level, counted in bytes), with at most the staging buffer's worth of
-//! compressed source in flight. Each request reads its source (a file or
+//! request-owned staging buffers in flight. Each request reads its source (a file or
 //! memory), inflates zlib data and/or unpacks BCPack data, and writes the
 //! destination (an address, or physical pages). Completion is what stays
 //! in order: a status entry is written once every request enqueued before
@@ -443,9 +443,14 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
         return read_overlapped(file, out, offset);
     }
     thread_local! {
-        static BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; MOST + SECTOR]);
+        static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     BUFFER.with_borrow_mut(|buffer| {
+        if buffer.is_empty() {
+            buffer.try_reserve_exact(MOST + SECTOR)
+                .map_err(|_| std::io::Error::from_raw_os_error(14))?;
+            buffer.resize(MOST + SECTOR, 0);
+        }
         let skip = buffer.as_ptr().align_offset(SECTOR);
         let before = (offset % sector) as usize;
         let len = (before + out.len()).next_multiple_of(SECTOR).min(MOST);
@@ -549,6 +554,7 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    peak_staged: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -614,6 +620,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    peak_staged: 0,
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -817,7 +824,11 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
+            tracing::info!(
+                staging_peak_bytes = self.peak_staged,
+                staging_active_bytes = self.staged,
+                staging_configured_bytes = self.staging,
+                staging_budget_bytes = victory_gpu::host_streaming_budget(self.staging),
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
@@ -829,6 +840,7 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            self.peak_staged = self.staged;
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -848,7 +860,10 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, Read { request, note }) = lane.reads.front()?;
         let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
+        let budget = victory_gpu::host_streaming_budget(self.staging);
+        // Zero-staging reads may run alongside an oversized buffered read.
+        // Preserve the oversized-single-request exception for progress.
+        if staging != 0 && self.staged > 0 && self.staged + staging > budget {
             self.starved = true;
             self.refused += 1;
             return None;
@@ -856,6 +871,7 @@ impl Lanes {
         lane.reads.pop_front();
         lane.running.insert(seq);
         self.staged += staging;
+        self.peak_staged = self.peak_staged.max(self.staged);
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -964,15 +980,29 @@ impl Lane {
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// Conservative bound on the large request-owned allocations made by
+/// execute/into_pages. A page window may eliminate the output allocation;
+/// charge its fallback in advance since the mapping can change at runtime.
+/// Does not include decoder internals or small page lists/worker I/O scratch.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    let options = request.options;
+    let compressed = options & (ZLIB | BCPACK) != 0;
+    let source = if compressed && options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
+    } else { 0 };
+    let intermediate = if options & ZLIB != 0 && options & BCPACK != 0 {
+        u64::from(request.intermediate_size)
+    } else { 0 };
+    let output = if options & PAGE_DESTINATION != 0 {
+        u64::from(if compressed { request.destination_size } else { request.source_size })
+    } else { 0 };
+    // Source and intermediate can coexist during zlib; the output fallback
+    // can coexist with the intermediate, but not with the original source
+    // once that source is replaced. Bound the actual peak, not their sum.
+    if intermediate != 0 {
+        intermediate + source.max(output)
     } else {
-        0
+        source + output
     }
 }
 
@@ -1410,8 +1440,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = staging_buffer(request.intermediate_size as usize)
+            .map_err(|hr| fail(hr, "allocating intermediate"))?;
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        // Explicitly release the old owned source before allocating output.
+        drop(source);
         packed.truncate(n);
         Cow::Owned(packed)
     } else {
@@ -1519,6 +1552,27 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
+/// Reserve before initializing: Vec's ordinary allocation failure aborts
+/// the entire process. Keep retries bounded, do not hold scheduler locks,
+/// and let the existing renderer sweep reclaim only idle resources.
+fn staging_buffer(size: usize) -> Result<Vec<u8>, HRESULT> {
+    let mut bytes = Vec::new();
+    for attempt in 0..=8 {
+        if bytes.try_reserve_exact(size).is_ok() {
+            bytes.resize(size, 0);
+            return Ok(bytes);
+        }
+        victory_gpu::host_allocation_failed();
+        if attempt == 0 {
+            tracing::warn!(size, "dstorage: staging allocation refused; requested renderer reclaim");
+        }
+        if attempt != 8 {
+            std::thread::sleep(std::time::Duration::from_millis(25u64 << attempt.min(3)));
+        }
+    }
+    Err(E_OUTOFMEMORY)
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
 fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
@@ -1528,7 +1582,7 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = staging_buffer(size)?;
     read_into(request, &mut bytes)?;
     Ok(Cow::Owned(bytes))
 }
@@ -1552,11 +1606,13 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         .files;
     let started = std::time::Instant::now();
     let (mut done, mut tries) = (0, 0);
+    let mut chunk = usize::MAX;
     let result = loop {
         if done == out.len() {
             break Ok(());
         }
-        let error = match files.read_at(&mut out[done..], request.offset + done as u64) {
+        let end = done + (out.len() - done).min(chunk);
+        let error = match files.read_at(&mut out[done..end], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => {
                 done += n;
@@ -1576,10 +1632,18 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             tries,
             "dstorage: a read of the file failed"
         );
+        let memory_pressure = matches!(error.raw_os_error(), Some(8 | 14 | 1450 | 1455));
+        if memory_pressure {
+            victory_gpu::host_allocation_failed();
+            // Reduce the size of subsequent kernel writes. Keep the exact
+            // offset of any bytes already read and never report false success.
+            chunk = chunk.min(256 << 10);
+        }
         if tries == READ_RETRIES {
             break Err(from_win32(&error));
         }
-        std::thread::sleep(std::time::Duration::from_millis(1 << tries));
+        let delay = if memory_pressure { 25u64 << tries.min(3) } else { 1u64 << tries };
+        std::thread::sleep(std::time::Duration::from_millis(delay));
         tries += 1;
         victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
@@ -1656,7 +1720,7 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
+    let mut data = staging_buffer(len)?;
     let n = fill(&mut data)?;
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
@@ -2211,6 +2275,7 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
+            peak_staged: 0,
             starved: false,
             clock: [0; 3],
             now: 0,
@@ -2252,6 +2317,30 @@ mod tests {
         assert_eq!(started[1] + started[2], 300, "{started:?}");
         assert_eq!(started[0], 30, "{started:?}");
         assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+    }
+
+    #[test]
+    fn staging_counts_intermediate_and_page_fallback() {
+        let mut r = request(ZLIB | 2 | PAGE_DESTINATION,
+            std::ptr::null_mut(), 90, std::ptr::null(), 0, 40);
+        r.intermediate_size = 60;
+        assert_eq!(staging_bytes(&r), 150);
+        r.options |= MEMORY_SOURCE;
+        assert_eq!(staging_bytes(&r), 150);
+        r.options = ZLIB | PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&r), 130);
+        r.options = PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&r), 40);
+        r.options = MEMORY_SOURCE | PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&r), 40);
+        r.options = MEMORY_SOURCE | ZLIB;
+        assert_eq!(staging_bytes(&r), 0);
+    }
+
+    #[test]
+    fn staging_buffer_is_zeroed() {
+        assert_eq!(staging_buffer(0).unwrap(), Vec::<u8>::new());
+        assert_eq!(staging_buffer(4096).unwrap(), vec![0; 4096]);
     }
 
     #[test]

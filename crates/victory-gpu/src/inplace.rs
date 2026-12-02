@@ -38,6 +38,11 @@
 #[cfg(windows)]
 use crate::heap_accounting::CountedAllocations as _;
 
+mod physical;
+mod section_port;
+
+use physical::{PhysicalSpan, Registry, View};
+
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -114,6 +119,7 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    pub(crate) section_backed: bool,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -130,12 +136,24 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, section_backed: false })
 }
 
-/// Title memory `[start, start + len)` in place, for a window outside
-/// buffers or a title buffer, if [`level`] asks for it and the memory can
-/// be opened; `None` leaves the caller to make a copy, as before.
+/// Experimental AMD section-backed sharing. Separate from private in-place.
+pub(crate) fn place_section_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    section_port::place_for(start, len, window)
+}
+
+pub(crate) fn section_touches(at: u64, len: u64) -> bool {
+    section_port::touches(at, len)
+}
+
+pub(crate) fn sweep_sections() {
+    section_port::sweep();
+}
+
+/// Title memory in place for a private committed window/buffer, if level
+/// asks for it. None leaves the caller to make a copy as before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
@@ -268,8 +286,8 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
 // placed buffer could show it) and which is scattered pages.
 
 struct Views {
-    /// By address: bytes, the section's handle, the offset in it.
-    views: BTreeMap<usize, (usize, usize, u64)>,
+    /// By address: bytes, handle, section offset, and saved lifetime.
+    views: BTreeMap<usize, View>,
     /// By section and byte offset of a 64 KiB page: the address of that
     /// page in every view that shows it. A write through one view of a
     /// page is a write of the bytes every other view shows
@@ -277,8 +295,8 @@ struct Views {
     pages: BTreeMap<(usize, u64), Vec<usize>>,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
-    /// Sections by handle: bytes, and whether made committed.
-    sections: Vec<(usize, u64, bool)>,
+    /// Canonical physical identities and section metadata.
+    physical: Registry,
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: Vec<(usize, usize)>,
@@ -290,7 +308,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     views: BTreeMap::new(),
     pages: BTreeMap::new(),
     pages_twice: 0,
-    sections: Vec::new(),
+    physical: Registry::new(),
     whole: Vec::new(),
 });
 
@@ -303,14 +321,16 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 }
 
 /// The runtime made a section of `bytes` for physical pages; `committed`
-/// if with `SEC_COMMIT` (only such a section can be opened as a heap).
+/// if its backing needs no per-page commit (SEC_COMMIT or file-backed).
+/// Driver support for opening a file-backed section is a separate question.
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     let mut v = views_mut();
-    v.sections.retain(|s| s.0 != section);
+    // A recycled handle must not inherit old virtual or reverse entries.
+    v.forget_section_views(section);
+    v.physical.register(section, bytes, committed);
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.retain(|w| w.0 != section);
-    v.sections.push((section, bytes, committed));
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -318,6 +338,8 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
+        v.forget_section_views(section);
+        v.physical.unregister(section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -334,7 +356,12 @@ pub fn title_memory_section_gone(section: usize) {
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
-        v.views.insert(at, (len, section, offset));
+        // Defensively retire overlapping registrations before inserting.
+        // Repeated notifications must not duplicate reverse-page entries.
+        if len == 0 || at.checked_add(len).is_none() || offset.checked_add(len as u64).is_none() { return; }
+        v.forget_range(at, len);
+        let binding = v.physical.bind(section, offset, len);
+        v.views.insert(at, (len, section, offset, binding));
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
@@ -352,30 +379,41 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
-    let mut v = views_mut();
-    if v.views.is_empty() {
-        return;
-    }
-    let end = at.saturating_add(len);
-    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
-    let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
-    for base in gone {
-        let Some((bytes, section, offset)) = v.views.remove(&base) else {
-            continue;
-        };
+    views_mut().forget_range(at, len);
+}
+
+impl Views {
+    fn remove_view(&mut self, base: usize) {
+        let Some((bytes, section, offset, _)) = self.views.remove(&base) else { return; };
         for k in 0..bytes.div_ceil(K64) {
             let key = (section, offset + (k * K64) as u64);
-            if let Some(pages) = v.pages.get_mut(&key) {
+            if let Some(pages) = self.pages.get_mut(&key) {
                 let page = base + k * K64;
                 let before = pages.len();
                 pages.retain(|&shown| shown != page);
                 let after = pages.len();
-                if after == 0 {
-                    v.pages.remove(&key);
-                }
-                v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
+                if after == 0 { self.pages.remove(&key); }
+                self.pages_twice = self.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
             }
         }
+    }
+
+    fn forget_range(&mut self, at: usize, len: usize) {
+        let end = at.saturating_add(len);
+        if end <= at || self.views.is_empty() { return; }
+        let first = self.views.range(..=at).next_back()
+            .filter(|(base, view)| base.saturating_add(view.0) > at).map_or(at, |(&base, _)| base);
+        let gone: Vec<usize> = self.views.range(first..end).map(|(&base, _)| base).collect();
+        for base in gone { self.remove_view(base); }
+    }
+
+    fn forget_section_views(&mut self, section: usize) {
+        // In the ordinary close path there are no remaining views. Avoid
+        // scanning the entire virtual index in that common case.
+        if self.pages.range((section, 0)..=(section, u64::MAX)).next().is_none() { return; }
+        let gone: Vec<usize> = self.views.iter().filter(|(_, view)| view.1 == section)
+            .map(|(&base, _)| base).collect();
+        for base in gone { self.remove_view(base); }
     }
 }
 
@@ -389,7 +427,7 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
         return out;
     }
     let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
-    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+    for (&base, &(bytes, section, offset, _)) in v.views.range(first.unwrap_or(start)..end) {
         let from = start.max(base) & !(K64 - 1);
         for page in (from..end.min(base + bytes)).step_by(K64) {
             let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
@@ -407,7 +445,7 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     let v = views();
-    let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
+    let Some((&base, &(bytes, section, offset, _))) = v.views.range(..=page).next_back() else {
         return Vec::new();
     };
     let within = page.wrapping_sub(base);
@@ -507,15 +545,15 @@ pub(crate) enum Cover {
     Run(usize, u64),
 }
 
-fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> Cover {
-    let end = at + len.max(1);
-    let Some((&base, &(bytes, section, offset))) = views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at) else {
+fn cover_in(views: &BTreeMap<usize, View>, at: usize, len: usize) -> Cover {
+    let Some(end) = at.checked_add(len.max(1)) else { return Cover::Holes; };
+    let Some((&base, &(bytes, section, offset, _))) = views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at) else {
         return Cover::None;
     };
     let first = (section, offset + (at - base) as u64);
     let (mut reached, mut one) = (base + bytes, true);
     while reached < end {
-        let Some(&(bytes, s, o)) = views.get(&reached) else {
+        let Some(&(bytes, s, o, _)) = views.get(&reached) else {
             return Cover::Holes;
         };
         one &= s == first.0 && o == first.1 + (reached - at) as u64;
@@ -529,6 +567,53 @@ pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
 }
 
+/// Snapshot the mapping registry once for this observer batch. Intersect
+/// exact view ranges, not just the first page; unrepresented bytes are
+/// explicitly unknown. Private memory is deliberately not identified by
+/// virtual address (it can be released and reallocated at that address).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn capture_physical_writes(
+    ranges: impl Iterator<Item = (usize, usize)>,
+) -> crate::gpu_write_journal::Batch {
+    use crate::gpu_write_journal::{Batch, Span};
+    let mut batch = Batch::default();
+    let v = views();
+    let mut exhausted = false;
+    for (at, end) in ranges {
+        if end < at {
+            batch.incomplete = true;
+            continue;
+        }
+        if end == at { continue; }
+        let bytes = (end - at) as u64;
+        batch.declared = batch.declared.saturating_add(bytes);
+        if exhausted { continue; }
+        let before = batch.mapped;
+        let first = v.views.range(..=at).next_back()
+            .filter(|(base, view)| base.saturating_add(view.0) > at)
+            .map_or(at, |(&base, _)| base);
+        for (&base, view) in v.views.range(first..end) {
+            let lo = base.max(at);
+            let hi = base.saturating_add(view.0).min(end);
+            if hi <= lo { continue; }
+            let Some(PhysicalSpan { section, start, end }) = v.physical.span(base, view, lo, hi) else {
+                batch.incomplete = true;
+                continue;
+            };
+            if !batch.add(Span { section, start, end }) {
+                // Stop expensive collection once the bounded scratch space
+                // is exhausted, but still count the raw declared bytes.
+                exhausted = true;
+                break;
+            }
+        }
+        if batch.mapped.saturating_sub(before) != bytes {
+            batch.incomplete = true;
+        }
+    }
+    batch
+}
+
 /// Another address of the title memory `[at, at + len)`, if it is a view of
 /// the title's pages, all of it one run of a section: in a view of ours of
 /// the whole section, which is never guarded (`crate::watch`) nor changed.
@@ -540,22 +625,20 @@ pub(crate) fn cover(at: usize, len: usize) -> Cover {
 pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
     let known = {
         let v = views();
-        let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
-            return None;
-        };
+        let run = v.physical.resolve(&v.views, at, len)?;
+        let (section, offset) = (run.handle, run.span.start);
         v.whole.iter().find(|w| w.0 == section).map(|w| (w.1, offset))
     };
     if let Some((base, offset)) = known {
         return (base != 0).then(|| base + offset as usize);
     }
     let mut v = views_mut();
-    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
-        return None;
-    };
+    let run = v.physical.resolve(&v.views, at, len)?;
+    let (section, offset) = (run.handle, run.span.start);
     let base = match v.whole.iter().find(|w| w.0 == section) {
         Some(w) => w.1,
         None => {
-            let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+            let bytes = v.physical.sections.get(&section)?.bytes;
             // SAFETY: the whole of a section the runtime made; a view the
             // title sees is of it, so its handle is open.
             let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
@@ -577,12 +660,9 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
     for asked in [false, true] {
         {
             let v = views();
-            let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
-            let within = page.wrapping_sub(base);
-            if within >= bytes || !within.is_multiple_of(K64) {
-                return None;
-            }
-            let offset = offset + within as u64;
+            let run = v.physical.resolve(&v.views, page, K64)?;
+            let (section, offset) = (run.handle, run.span.start);
+            if offset % K64 as u64 != 0 { return None; }
             if let Some(whole) = v.whole.iter().find(|w| w.0 == section) {
                 let mut shown = [0; 8];
                 let all = v.pages.get(&(section, offset))?;
@@ -667,10 +747,20 @@ impl Rig {
             self.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             self.done += 1;
-            self.queue.Signal(&self.fence, self.done)?;
-            self.fence.SetEventOnCompletion(self.done, self.event)?;
-            if WaitForSingleObject(self.event, 10_000).0 != 0 {
-                return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+            if let Err(e) = self.queue.Signal(&self.fence, self.done) {
+                // Submitted GPU work may still hold the caller's buffers.
+                // Without a signal there is no safe way to return them on
+                // a live device. Fail only this diagnostic execution.
+                self.device.GetDeviceRemovedReason()?;
+                tracing::error!(error = %e, "in place probe could not signal its fence");
+                std::process::abort();
+            }
+            let event = self.fence.SetEventOnCompletion(self.done, self.event);
+            let waited = event.is_ok() && WaitForSingleObject(self.event, 10_000).0 == 0;
+            if !waited && self.fence.GetCompletedValue() < self.done {
+                self.device.GetDeviceRemovedReason()?;
+                tracing::error!("in place probe fence did not complete; cannot release live GPU objects safely");
+                std::process::abort();
             }
             self.device.GetDeviceRemovedReason()
         }
@@ -837,8 +927,13 @@ pub(crate) fn probe(device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>
     unsafe {
         private(&mut p, &mut rig);
         section(&mut p, &mut rig);
-        if mb > 0 {
+        if std::env::var_os("VICTORY_ARCH_FILE_PROBE").is_some_and(|v| v == "1") {
+            file_backing_probes(&mut p, device, memory);
+        } else if mb > 0 {
             cost(&mut p, &mut rig, memory, mb);
+        }
+        if std::env::var_os("VICTORY_ARCH_ARENA_PROBE").is_some_and(|v| v == "1") {
+            shared_arena_probe(&mut p, device, memory);
         }
     }
     p.lines.push(format!(
@@ -1002,6 +1097,254 @@ unsafe fn section(p: &mut Probe, rig: &mut Rig) {
     }
 }
 
+// Disposable sparse backing. The handles are owned by Rust, and the file
+// is removed on close. No memory or handles of the title are used here.
+fn sparse_probe_section(size: usize) -> std::io::Result<(std::fs::File, std::os::windows::io::OwnedHandle)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::{AsRawHandle, FromRawHandle}};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!("VIctory-arch-probe-{}-{}.tmp",
+        std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed)));
+    // FILE_SHARE_READ | WRITE | DELETE, FILE_FLAG_DELETE_ON_CLOSE |
+    // FILE_ATTRIBUTE_TEMPORARY, same semantics as the HLE sparse backing.
+    let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true)
+        .share_mode(7).custom_flags(0x0400_0100).open(path)?;
+    let mut returned = 0u32;
+    // SAFETY: valid file handle, FSCTL_SET_SPARSE with no input/output buffer.
+    let ok = unsafe { windows_sys::Win32::System::IO::DeviceIoControl(
+        file.as_raw_handle().cast(), 0x0009_00c4, std::ptr::null(), 0,
+        std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut()) };
+    if ok == 0 { return Err(std::io::Error::last_os_error()); }
+    file.set_len(size as u64)?;
+    // SAFETY: the file is open read/write; the mapping owns its own ref.
+    let handle = unsafe { mem::CreateFileMappingW(file.as_raw_handle().cast(),
+        std::ptr::null(), mem::PAGE_READWRITE, 0, size as u32, std::ptr::null()) };
+    if handle.is_null() { return Err(std::io::Error::last_os_error()); }
+    Ok((file, unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle.cast()) }))
+}
+
+struct ProbeView(mem::MEMORY_MAPPED_VIEW_ADDRESS);
+impl ProbeView {
+    fn new(handle: usize) -> Option<Self> {
+        let view = unsafe { mem::MapViewOfFile(handle as _, mem::FILE_MAP_WRITE, 0, 0, K64) };
+        (!view.Value.is_null()).then(|| Self(view))
+    }
+    fn ptr(&self) -> *mut u8 { self.0.Value.cast() }
+}
+impl Drop for ProbeView {
+    fn drop(&mut self) {
+        // SAFETY: exactly this owned view, no GPU address was opened on it.
+        unsafe { mem::UnmapViewOfFile(self.0) };
+    }
+}
+
+fn probe_room() -> (u64, u64) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut s: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    s.dwLength = size_of_val(&s) as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut s) } == 0 { return (0, 0); }
+    (s.ullAvailPhys >> 20, s.ullAvailPageFile >> 20)
+}
+
+fn file_backing_probes(p: &mut Probe, device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>) {
+    use std::os::windows::io::AsRawHandle;
+    let account = || {
+        let (ram, commit) = probe_room();
+        format!("working_mib={} free_ram_mib={ram} commit_left_mib={commit} dxgi_local_and_nonlocal_mib={:?}",
+            working_set_mb(), memory().map(|m| m.map(|v| v >> 20)))
+    };
+    for mb in [16usize, 64, 256] {
+        let (ram, commit) = probe_room();
+        if ram < mb as u64 + 256 || commit < mb as u64 + 512 {
+            p.lines.push(format!("file backing {mb} MiB: skipped, insufficient probe headroom"));
+            continue;
+        }
+        p.lines.push(format!("file backing {mb} MiB before: {}", account()));
+        let (_file, mapping) = match sparse_probe_section(mb << 20) {
+            Ok(pair) => pair,
+            Err(e) => { p.lines.push(format!("file backing {mb} MiB create failed: {e}")); continue; }
+        };
+        let handle = mapping.as_raw_handle() as usize;
+        let start = std::time::Instant::now();
+        let opened = open(device, From::Section(handle));
+        p.lines.push(format!("file backing {mb} MiB open: {} in {:.2} ms; {}", hr(&opened),
+            start.elapsed().as_secs_f64() * 1000.0, account()));
+        let Ok(heap) = opened else { continue; };
+        let resource = place(device, &heap, 0, K64 as u64);
+        p.lines.push(format!("file backing {mb} MiB placed 64 KiB: {}", hr(&resource)));
+        let Ok(buffer) = resource else { continue; };
+        let (Some(first), Some(alias)) = (ProbeView::new(handle), ProbeView::new(handle)) else {
+            p.lines.push(format!("file backing {mb} MiB map failed")); continue;
+        };
+        let mut rig = match Rig::new(device) {
+            Ok(rig) => rig,
+            Err(e) => { p.lines.push(format!("file backing {mb} MiB queue failed: {e}")); break; }
+        };
+        let pageable: ID3D12Pageable = match heap.cast() { Ok(v) => v, Err(_) => continue };
+        // SAFETY: a live heap owned by this probe. Balance this extra
+        // residency reference only after successful fence completion.
+        let resident = unsafe { device.MakeResident(&[Some(pageable.clone())]) };
+        p.lines.push(format!("file backing {mb} MiB resident: {}; {}", hr(&resident), account()));
+        if resident.is_err() { continue; }
+        fill(first.ptr(), K64, 91);
+        let aliases = same(alias.ptr(), unsafe { std::slice::from_raw_parts(first.ptr(), K64) });
+        let read = rig.fetch(&buffer, 0, K64);
+        let read_ok = read.as_ref().is_ok_and(|v| same(first.ptr(), v));
+        if read.is_err() {
+            p.lines.push(format!("file backing {mb} MiB GPU read failed: {}", hr(&read)));
+            // Never reuse a rig after an error. Rig::run only returns
+            // after completion or device removal once work is submitted.
+            break;
+        }
+        let written = [0xa5u8; 64];
+        let store = rig.store(&buffer, 128, &written);
+        if store.is_err() {
+            p.lines.push(format!("file backing {mb} MiB GPU write failed: {}", hr(&store)));
+            break;
+        }
+        let write_ok = same(unsafe { first.ptr().add(128) }, &written)
+            && same(unsafe { alias.ptr().add(128) }, &written);
+        drop((first, alias));
+        // No title view exists: write through the section heap, then map again.
+        let store = rig.store(&buffer, 256, &written);
+        if store.is_err() {
+            p.lines.push(format!("file backing {mb} MiB write without views failed: {}", hr(&store)));
+            break;
+        }
+        let remap_ok = ProbeView::new(handle).is_some_and(|view| same(unsafe { view.ptr().add(256) }, &written));
+        // SAFETY: the probe's last fence has completed; balances MakeResident.
+        let evicted = unsafe { device.Evict(&[Some(pageable)]) };
+        p.lines.push(format!("file backing {mb} MiB verdict: aliases={aliases} gpu_read={read_ok} gpu_write={write_ok} remap={remap_ok} evict={}; {}", hr(&evicted), account()));
+        drop((rig, buffer, heap));
+        p.lines.push(format!("file backing {mb} MiB after GPU objects dropped: {}", account()));
+    }
+}
+
+/// Checked, monotonic placement in a heap. No offset can be reused while
+/// any resource in the arena may still be referenced by a GPU command.
+fn arena_take(cursor: &mut u64, capacity: u64, size: u64, align: u64) -> Option<u64> {
+    if size == 0 || !align.is_power_of_two() { return None; }
+    let start = cursor.checked_add(align - 1)? & !(align - 1);
+    let end = start.checked_add(size)?;
+    if end > capacity { return None; }
+    *cursor = end;
+    Some(start)
+}
+
+/// Prototype only: two independent placed resources in one CUSTOM L0 heap.
+/// Keep the heap and both resources alive until all of the probe's fences
+/// complete. No game descriptors, residency changes or alias reuse here.
+fn shared_arena_probe(p: &mut Probe, device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>) {
+    const CAPACITY: u64 = 16 << 20;
+    let (ram, commit) = probe_room();
+    if ram < 512 || commit < 768 {
+        p.lines.push("shared arena probe: skipped, insufficient headroom".into());
+        return;
+    }
+    let before = memory();
+    let result = (|| -> windows::core::Result<(bool, bool, bool, u64, u64)> {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: CAPACITY,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: a valid buffer-only heap description and output.
+        unsafe { device.create_counted_heap(&desc, &mut heap)?; }
+        let heap = heap.ok_or_else(windows::core::Error::empty)?;
+        let mut cursor = 0u64;
+        let mut allocate = |bytes: u64| -> windows::core::Result<(ID3D12Resource, u64)> {
+            let d = buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+            let offset = arena_take(&mut cursor, CAPACITY, info.SizeInBytes, info.Alignment)
+                .ok_or_else(windows::core::Error::empty)?;
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: the range is aligned, inside the heap, and disjoint
+            // from every earlier allocation.
+            unsafe { device.CreatePlacedResource(&heap, offset, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r)?; }
+            Ok((r.ok_or_else(windows::core::Error::empty)?, offset))
+        };
+        let (a, a_at) = allocate(3 * K64 as u64)?;
+        let (b, b_at) = allocate(5 * K64 as u64)?;
+        let mut rig = Rig::new(device)?;
+        // Explicit activation before first use, even though the slices do
+        // not overlap. The queue completes before any resource is released.
+        rig.run(|list| unsafe {
+            for r in [&a, &b] {
+                let mut barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                            pResourceBefore: std::mem::ManuallyDrop::new(None),
+                            pResourceAfter: std::mem::ManuallyDrop::new(Some(r.clone())),
+                        }),
+                    },
+                };
+                list.ResourceBarrier(std::slice::from_ref(&barrier));
+                // The union has no automatic destructor; release the clone.
+                let mut alias = std::mem::ManuallyDrop::take(&mut barrier.Anonymous.Aliasing);
+                std::mem::ManuallyDrop::drop(&mut alias.pResourceAfter);
+            }
+        })?;
+        let pattern_a = [0x35u8; 256];
+        let pattern_b = [0xc7u8; 256];
+        let cpu_write = |r: &ID3D12Resource, bytes: &[u8]| -> windows::core::Result<()> {
+            let mut data = std::ptr::null_mut();
+            unsafe {
+                r.Map(0, None, Some(&mut data))?;
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast::<u8>(), bytes.len());
+                r.Unmap(0, None);
+            }
+            Ok(())
+        };
+        let cpu_matches = |r: &ID3D12Resource, bytes: &[u8]| -> windows::core::Result<bool> {
+            let mut data = std::ptr::null_mut();
+            unsafe {
+                r.Map(0, None, Some(&mut data))?;
+                let yes = same(data.cast(), bytes);
+                r.Unmap(0, None);
+                Ok(yes)
+            }
+        };
+        cpu_write(&a, &pattern_a)?;
+        cpu_write(&b, &pattern_b)?;
+        let read_a = rig.fetch(&a, 0, 256)?;
+        let read_b = rig.fetch(&b, 0, 256)?;
+        let reads = read_a.as_slice() == &pattern_a[..] && read_b.as_slice() == &pattern_b[..];
+        let gpu_pattern = [0x9du8; 256];
+        rig.store(&a, 0, &gpu_pattern)?;
+        let writes = cpu_matches(&a, &gpu_pattern)?;
+        let isolated = cpu_matches(&b, &pattern_b)? && rig.fetch(&b, 0, 256)?.as_slice() == &pattern_b[..];
+        p.lines.push(format!("shared arena probe live: offsets={a_at},{b_at} used={cursor} heap={CAPACITY} dxgi_mib={:?}",
+            memory().map(|v| v.map(|n| n >> 20))));
+        Ok((reads, writes, isolated, a_at, b_at))
+    })();
+    match result {
+        Ok((reads, writes, isolated, a, b)) => p.lines.push(format!(
+            "shared arena probe verdict: cpu_to_gpu={reads} gpu_to_cpu={writes} disjoint={isolated} offsets={a},{b}; dxgi_before={before:?} after={:?}", memory())),
+        Err(e) => p.lines.push(format!("shared arena probe refused: {e}")),
+    }
+}
+
+#[test]
+fn arena_placement_is_disjoint_and_checked() {
+    let mut cursor = 0;
+    assert_eq!(arena_take(&mut cursor, 1024, 3, 64), Some(0));
+    assert_eq!(arena_take(&mut cursor, 1024, 64, 64), Some(64));
+    assert_eq!(arena_take(&mut cursor, 1024, 1000, 64), None);
+    assert_eq!(cursor, 128);
+    assert_eq!(arena_take(&mut cursor, 1024, 1, 3), None);
+    assert_eq!(arena_take(&mut cursor, 1024, 0, 64), None);
+    let mut max = u64::MAX;
+    assert_eq!(arena_take(&mut max, u64::MAX, 1, 64), None);
+}
+
 /// What opening costs, on `mb` MB each of private memory never touched
 /// and of a committed section never touched: the time, the working set,
 /// the card's account of the PC's memory shared with it; and how fast the
@@ -1119,6 +1462,105 @@ fn kind_of(at: usize, len: usize, known: &mut Vec<(usize, usize)>) -> usize {
     }
 }
 
+/// A physical interval is identified by the section and byte offsets, not
+/// by a guest virtual address. The section registry is held during the
+/// collection; these intervals are never used to address memory afterwards.
+type PhysicalInterval = PhysicalSpan;
+
+fn physical_union(intervals: &mut [PhysicalInterval]) -> u64 {
+    intervals.sort_unstable();
+    let mut current: Option<PhysicalInterval> = None;
+    let mut bytes = 0u64;
+    for &r in intervals.iter() {
+        if r.start >= r.end { continue; }
+        match &mut current {
+            Some(old) if old.section == r.section && r.start <= old.end => old.end = old.end.max(r.end),
+            _ => {
+                if let Some(old) = current { bytes = bytes.saturating_add(old.end - old.start); }
+                current = Some(r);
+            }
+        }
+    }
+    if let Some(old) = current { bytes = bytes.saturating_add(old.end - old.start); }
+    bytes
+}
+
+fn in_one_segment(offset: u64, len: u64, segment: u64) -> bool {
+    len > 0 && segment > 0 && offset.checked_add(len - 1)
+        .is_some_and(|last| offset / segment == last / segment)
+}
+
+/// Count the true union of mapped physical bytes covered by live copy
+/// intervals. Holes and private memory are not called physical duplicates.
+/// A bounded scratch vector prevents a large census from growing without
+/// limit. No diagnostic estimate is emitted on partial collection.
+fn physical_copy_census(spans: &[(u64, u64, bool)]) -> String {
+    const MAX_INTERVALS: usize = 262_144;
+    let mut intervals = Vec::new();
+    let mut mapped = 0u64;
+    let mut run_bytes = 0u64;
+    let mut run_ready = 0u64;
+    let mut candidates = [0u64; 3];
+    let mut windows = 0u64;
+    let mut total = 0u64;
+    {
+        let v = views();
+        for &(start, len, window) in spans {
+            total = total.saturating_add(len);
+            if window { windows = windows.saturating_add(len); }
+            let (Ok(at), Ok(n)) = (usize::try_from(start), usize::try_from(len)) else { continue; };
+            let Some(end) = at.checked_add(n).filter(|&e| e > at) else { continue; };
+            if let Some(run) = v.physical.resolve(&v.views, at, n) {
+                let offset = run.span.start;
+                run_bytes = run_bytes.saturating_add(len);
+                if v.physical.sections.get(&run.handle).is_some_and(|s| s.committed) {
+                    run_ready = run_ready.saturating_add(len);
+                    for (i, mb) in [16u64, 64, 256].into_iter().enumerate() {
+                        if in_one_segment(offset, len, mb << 20) {
+                            candidates[i] = candidates[i].saturating_add(len);
+                        }
+                    }
+                }
+            }
+            // Start with a possible view containing the first byte, then
+            // visit only views whose starts are inside the requested span.
+            let first = v.views.range(..=at).next_back()
+                .filter(|(base, view)| base.saturating_add(view.0) > at)
+                .map_or(at, |(&base, _)| base);
+            for (&base, view) in v.views.range(first..end) {
+                let lo = base.max(at);
+                let hi = base.saturating_add(view.0).min(end);
+                let Some(span) = v.physical.span(base, view, lo, hi) else { continue; };
+                if intervals.len() == MAX_INTERVALS || intervals.try_reserve(1).is_err() {
+                    return "census, physical copies: skipped, interval scratch limit reached".into();
+                }
+                intervals.push(span);
+                mapped = mapped.saturating_add(span.end - span.start);
+            }
+        }
+    }
+    let unique = physical_union(&mut intervals);
+    format!("census, physical copies: spans={} MiB windows={} MiB mapped={} MiB unique_section_bytes={} MiB duplicate_mapped={} MiB contiguous={} MiB committed_or_file_contiguous={} MiB simulated_single_segment_16_64_256_mib={:?} intervals={}",
+        total >> 20, windows >> 20, mapped >> 20, unique >> 20, mapped.saturating_sub(unique) >> 20,
+        run_bytes >> 20, run_ready >> 20, candidates.map(|n| n >> 20), intervals.len())
+}
+
+#[test]
+fn physical_identity_counts_aliases_only_within_the_same_section() {
+    let mut spans = [
+        PhysicalInterval { section: 1, start: 0, end: 64 },
+        PhysicalInterval { section: 1, start: 32, end: 96 },
+        PhysicalInterval { section: 1, start: 0, end: 64 },
+        PhysicalInterval { section: 2, start: 0, end: 64 },
+        PhysicalInterval { section: 2, start: 64, end: 80 },
+    ];
+    assert_eq!(physical_union(&mut spans), 176);
+    assert!(in_one_segment(63, 1, 64));
+    assert!(!in_one_segment(63, 2, 64));
+    assert!(!in_one_segment(u64::MAX, 2, 64));
+    assert!(!in_one_segment(0, 0, 64));
+}
+
 /// The census lines for `spans` (start, bytes, whether a window outside
 /// buffers).
 fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
@@ -1140,6 +1582,7 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
             }
         }
     }
+    lines.push(physical_copy_census(spans));
     let v = views();
     let (count, bytes) = (v.views.len(), v.views.values().map(|view| view.0 as u64).sum::<u64>());
     let pages = v.views.values().filter(|view| view.0 == K64).count();
@@ -1149,11 +1592,12 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         bytes >> 20,
         big >> 20
     ));
-    for &(_, bytes, committed) in &v.sections {
+    for section in v.physical.sections.values() {
+        let (bytes, committed) = (section.bytes, section.committed);
         lines.push(format!(
             "census, a section of {} MB, {}",
             bytes >> 20,
-            if committed { "committed: it can be opened as one heap" } else { "reserved: refused as a heap until it is made with SEC_COMMIT" }
+            if committed { "committed or file-backed: driver acceptance must be probed" } else { "reserved: refused as a heap until it is made with SEC_COMMIT" }
         ));
     }
     lines
@@ -1223,7 +1667,7 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
-    if level() > 0 {
+    if level() > 0 || section_port::enabled() {
         say();
     }
     if probe_level() == 0 {
@@ -1248,25 +1692,38 @@ pub(crate) fn tick() {
         }
         Err(started) => started,
     };
-    let due = match DONE.load(Ordering::Relaxed) {
-        0 => now >= started + 30_000,
-        1 => now >= started + 150_000,
-        _ => false,
-    };
-    if due {
-        let which = DONE.fetch_add(1, Ordering::Relaxed);
-        std::thread::spawn(move || {
-            let spans = crate::shadow::spans();
-            for line in census_of(&spans) {
-                tracing::info!("in place {line}");
-            }
-            if which == 0 && probe_level() >= 2 {
-                for line in real_part(&spans) {
-                    tracing::info!("in place probe: {line}");
-                }
-            }
-        });
+    // One worker at a time; time-based samples alone missed the world's
+    // allocation burst. Each threshold is recorded once, even if the title
+    // crosses it between sweeps. The sample is a point-in-time approximation.
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mut due = 0u64;
+    if now.saturating_sub(started) >= 30_000 { due |= 1; }
+    if now.saturating_sub(started) >= 150_000 { due |= 2; }
+    let done = DONE.load(Ordering::Relaxed);
+    if done & 12 != 12 {
+        let bytes = crate::shadow::window_backing_bytes();
+        if bytes >= 1 << 30 { due |= 4; }
+        if bytes >= 2 << 30 { due |= 8; }
     }
+    let due = due & !done;
+    if due == 0 || RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let worker = std::thread::Builder::new().name("victory-inplace-census".into()).spawn(move || {
+        let spans = crate::shadow::spans();
+        tracing::info!(trigger_mask = due, "in place census trigger (1=30s, 2=150s, 4=1GiB, 8=2GiB)");
+        for line in census_of(&spans) {
+            tracing::info!("in place {line}");
+        }
+        if due & 1 != 0 && probe_level() >= 2 {
+            for line in real_part(&spans) {
+                tracing::info!("in place probe: {line}");
+            }
+        }
+        DONE.fetch_or(due, Ordering::Relaxed);
+        RUNNING.store(false, Ordering::Release);
+    });
+    if worker.is_err() { RUNNING.store(false, Ordering::Release); }
 }
 
 #[cfg(test)]
@@ -1308,19 +1765,42 @@ mod tests {
     fn views_say_what_one_placed_buffer_could_show() {
         let mut views = BTreeMap::new();
         let at = 0x7_0000_0000usize;
-        views.insert(at, (4 * K64, 9, 16 * K64 as u64));
+        views.insert(at, (4 * K64, 9, 16 * K64 as u64, None));
         // Continues the first in the section.
-        views.insert(at + 4 * K64, (2 * K64, 9, 20 * K64 as u64));
+        views.insert(at + 4 * K64, (2 * K64, 9, 20 * K64 as u64, None));
         // Follows in address, from elsewhere in the section.
-        views.insert(at + 6 * K64, (K64, 9, 3 * K64 as u64));
+        views.insert(at + 6 * K64, (K64, 9, 3 * K64 as u64, None));
         // After a gap of one page.
-        views.insert(at + 8 * K64, (K64, 9, 4 * K64 as u64));
+        views.insert(at + 8 * K64, (K64, 9, 4 * K64 as u64, None));
         assert_eq!(cover_in(&views, at + K64, 2 * K64), Cover::Run(9, 17 * K64 as u64));
         assert_eq!(cover_in(&views, at + K64, 5 * K64), Cover::Run(9, 17 * K64 as u64));
         assert_eq!(cover_in(&views, at, 7 * K64), Cover::Scattered);
         assert_eq!(cover_in(&views, at + 6 * K64, 3 * K64), Cover::Holes);
         assert_eq!(cover_in(&views, at + 7 * K64, K64), Cover::None);
         assert_eq!(cover_in(&views, at - K64, 2 * K64), Cover::None);
+    }
+
+    #[test]
+    fn repeated_mapping_does_not_duplicate_reverse_entries() {
+        // Local registry: no global Windows mappings or test interference.
+        let mut v = Views {
+            views: BTreeMap::new(), pages: BTreeMap::new(), pages_twice: 0,
+            physical: Registry::new(), whole: Vec::new(),
+        };
+        v.physical.register(1, K64 as u64, false);
+        let binding = v.physical.bind(1, 0, K64);
+        v.views.insert(K64, (K64, 1, 0, binding));
+        v.views.insert(2 * K64, (K64, 1, 0, binding));
+        v.pages.insert((1, 0), vec![K64, 2 * K64]);
+        v.pages_twice = 1;
+        v.forget_range(K64, 0);
+        assert_eq!(v.pages_twice, 1);
+        v.forget_range(K64, K64);
+        assert_eq!(v.pages.get(&(1, 0)).unwrap(), &[2 * K64]);
+        assert_eq!(v.pages_twice, 0);
+        v.forget_section_views(1);
+        assert!(v.views.is_empty());
+        assert!(v.pages.is_empty());
     }
 
     /// What the runtime forgets when memory is mapped anew.

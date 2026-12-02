@@ -799,20 +799,11 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
     PAGES.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `count` is in and out (pages wanted, pages given); all or nothing here.
-pub extern "system" fn XMemAllocatePhysicalPages(
-    flags: u64,
-    count: *mut usize,
-    pages: *mut usize,
-) -> BOOL {
-    if count.is_null() || pages.is_null() {
-        return 0;
-    }
-    // SAFETY: checked non-null.
-    let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
-        return 0;
-    };
+/// Backing of a physical-page run. No guest page number is assigned here.
+/// Keep sparse/SEC_RESERVE semantics: allocating guest page IDs must not
+/// charge Windows commit for all pages before they are mapped.
+fn allocate_section(n: usize) -> Option<Arc<Section>> {
+    let size = n.checked_mul(PAGE).filter(|&s| s > 0)?;
     // The default is a pagefile-backed `SEC_RESERVE` section, committed only
     // for pages the title actually maps. On a constrained Windows PC, an
     // opt-in sparse file backs those same views without spending pagefile
@@ -855,38 +846,108 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
+        return None;
     }
-    tracing::debug!(
-        n,
-        flags = format_args!("{flags:#x}"),
-        "XMemAllocatePhysicalPages"
-    );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section {
+    let mut committed = Vec::new();
+    if committed.try_reserve_exact(n.div_ceil(64)).is_err() {
+        // SAFETY: no view or GPU registration of this section exists yet.
+        unsafe { CloseHandle(handle) };
+        return None;
+    }
+    committed.resize_with(n.div_ceil(64), || std::sync::atomic::AtomicU64::new(0));
+    // File-backed mappings need no per-page VirtualAlloc(MEM_COMMIT).
+    // This flag is not evidence that the D3D12 driver accepts the section.
+    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine() || backing_file.is_some());
+    Some(Arc::new(Section {
         handle,
         backing_file,
         pages: n,
         window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-    });
+        committed: committed.into_boxed_slice(),
+    }))
+}
+
+/// Optional segmentation of physical backing, not the guest address space.
+/// Existing map/alias and DirectStorage paths already split on Section.
+/// Off by default; Windows only until the other hosts have been tested.
+fn physical_segment_pages(n: usize, mib: Option<usize>) -> usize {
+    match mib {
+        Some(mib) if matches!(mib, 16 | 64 | 256) => n.min((mib << 20) / PAGE),
+        _ => n,
+    }
+}
+
+#[test]
+fn physical_backing_segment_sizes() {
+    assert_eq!(physical_segment_pages(10_000, Some(16)), 256);
+    assert_eq!(physical_segment_pages(10_000, Some(64)), 1024);
+    assert_eq!(physical_segment_pages(10_000, Some(256)), 4096);
+    assert_eq!(physical_segment_pages(3, Some(64)), 3);
+    assert_eq!(physical_segment_pages(10_000, Some(1)), 10_000);
+    assert_eq!(physical_segment_pages(10_000, None), 10_000);
+}
+
+/// `count` is in and out (pages wanted, pages given); all or nothing here.
+pub extern "system" fn XMemAllocatePhysicalPages(
+    flags: u64,
+    count: *mut usize,
+    pages: *mut usize,
+) -> BOOL {
+    if count.is_null() || pages.is_null() {
+        return 0;
+    }
+    // SAFETY: checked non-null.
+    let n = unsafe { *count };
+    if n.checked_mul(PAGE).filter(|&s| s > 0).is_none() {
+        return 0;
+    }
+    let mib = if on_wine() { None } else {
+        std::env::var("VICTORY_PHYSICAL_SEGMENT_MB").ok().and_then(|v| v.parse::<usize>().ok())
+    };
+    let per = physical_segment_pages(n, mib);
+    let mut sections = Vec::new();
+    if sections.try_reserve_exact(n.div_ceil(per)).is_err() {
+        unsafe { count.write(0) };
+        return 0;
+    }
+    // Prepare the entire request before publishing any physical page IDs.
+    // On failure dropping the prepared sections rolls back their handles.
+    for at in (0..n).step_by(per) {
+        let Some(section) = allocate_section((n - at).min(per)) else {
+            unsafe { count.write(0) };
+            return 0;
+        };
+        sections.push(section);
+    }
     let mut table = page_table_mut();
     let first = table.next_page;
-    table.next_page += n * FRAMES;
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
+    let next = n.checked_mul(FRAMES).and_then(|bytes| first.checked_add(bytes));
+    let Some(next) = next else {
+        drop(table);
+        unsafe { count.write(0) };
+        return 0;
+    };
+    if table.pages.try_reserve(n).is_err() {
+        drop(table);
+        unsafe { count.write(0) };
+        return 0;
+    }
+    table.next_page = next;
+    let mut index = 0;
+    for section in &sections {
+        for local in 0..section.pages {
+            table.pages.insert(first + index * FRAMES, Slice {
+                section: section.clone(),
+                index: local,
+            });
+            index += 1;
+        }
     }
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
     drop(table);
+    tracing::info!(n, sections = sections.len(), segment_mib = (per * PAGE) >> 20,
+        flags = format_args!("{flags:#x}"), "physical backing allocation (guest IDs preserved)");
     for index in 0..n {
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };

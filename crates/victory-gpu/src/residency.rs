@@ -26,13 +26,37 @@ static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
-        RECLAIM_REQUESTED.store(true, Ordering::Release);
-        RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+        external_allocation_failure();
     }
 }
 
 /// Something could not get memory: the next sweep trims at once
 /// (`take_reclaim_request`), as after a failed D3D12 allocation.
+pub(crate) fn external_allocation_failure() {
+    request_reclaim();
+    RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+}
+
+/// Admission hint only: read the last published commit sample without taking
+/// renderer locks, since the caller can hold the DirectStorage scheduler lock.
+/// Keep a progress floor so a load is not dependent on a future GPU present.
+pub(crate) fn streaming_budget(configured: u64) -> u64 {
+    streaming_budget_for(configured, AVAILABLE_COMMIT.load(Ordering::Relaxed))
+}
+
+fn streaming_budget_for(configured: u64, available: u64) -> u64 {
+    configured.min((available.saturating_sub(512 * MIB) / 4).max(32 * MIB))
+}
+
+#[cfg(test)]
+#[test]
+fn streaming_budget_keeps_progress_and_honors_configured_limit() {
+    assert_eq!(streaming_budget_for(256 * MIB, u64::MAX), 256 * MIB);
+    assert_eq!(streaming_budget_for(256 * MIB, 768 * MIB), 64 * MIB);
+    assert_eq!(streaming_budget_for(256 * MIB, 0), 32 * MIB);
+    assert_eq!(streaming_budget_for(16 * MIB, 0), 16 * MIB);
+}
+
 pub(crate) fn request_reclaim() {
     RECLAIM_REQUESTED.store(true, Ordering::Release);
 }

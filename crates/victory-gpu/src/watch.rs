@@ -3670,6 +3670,7 @@ mod tests {
             let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes).Value as usize;
             assert_ne!(one, 0);
             assert_ne!(two, 0);
+            crate::title_memory_section(section as usize, bytes as u64, true);
             crate::inplace::title_memory_view(one, bytes, section as usize, 0);
             crate::inplace::title_memory_view(two, bytes, section as usize, 0);
             (section as usize, one, two)
@@ -3690,6 +3691,7 @@ mod tests {
                 })
             };
         }
+        crate::title_memory_section_gone(section);
         // SAFETY: the section's last reference.
         unsafe { CloseHandle(section as *mut std::ffi::c_void) };
     }
@@ -3838,7 +3840,6 @@ mod tests {
     #[test]
     fn what_the_title_puts_in_beside_a_guard_is_told() {
         let (section, one, two) = two_views(BLOCK);
-        crate::title_memory_section(section, BLOCK as u64, true);
         let page = |view: usize| view / PAGE;
         for view in [one, two] {
             assert_eq!(guard(view, view + BLOCK), Some(vec![page(view)]));
@@ -3878,7 +3879,6 @@ mod tests {
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         drop_views(section, &[one, two], BLOCK);
-        crate::title_memory_section_gone(section);
     }
 
     /// Stores that fault, and copies, as the title makes them: what is there
@@ -3893,7 +3893,6 @@ mod tests {
         }
         const SIZE: usize = 2 * BLOCK;
         let (section, one, two) = two_views(SIZE);
-        crate::title_memory_section(section, SIZE as u64, true);
         let pages = |view: usize| vec![view / PAGE, view / PAGE + 1];
         assert_eq!(guard(one, one + SIZE), Some(pages(one)));
         assert_eq!(guard(two, two + SIZE), Some(pages(two)));
@@ -3949,7 +3948,6 @@ mod tests {
         assert!(writable(one));
         crate::titlewrite::ON_IN_TEST.set(false);
         drop_views(section, &[one, two], SIZE);
-        crate::title_memory_section_gone(section);
     }
 
     /// Of a page taken before, what is taken again is the kernel's pages

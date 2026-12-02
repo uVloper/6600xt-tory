@@ -8,7 +8,7 @@
 #[cfg(windows)]
 use crate::heap_accounting::CountedAllocations as _;
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_TIMEOUT, WPARAM};
@@ -20,6 +20,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
+
+mod retirement;
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -78,7 +80,34 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+static RETIRED: std::sync::LazyLock<Mutex<RetiredQueue>> =
+    std::sync::LazyLock::new(|| Mutex::new(RetiredQueue::default()));
+
+#[derive(Default)]
+struct RetiredQueue {
+    objects: std::collections::VecDeque<(u64, Retired)>,
+    // Exact same resource AND retirement horizon only. Keep the original
+    // FIFO ordering and conservative submission lag. The queued COM ref
+    // prevents its address from being recycled while the key is present.
+    keys: std::collections::HashSet<(u64, usize)>,
+    resources: retirement::ResourceQueue<ID3D12Resource>,
+}
+
+fn coalesce_retired_resources() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COALESCE_RESOURCE_RETIRE").is_some_and(|v| v == "1"))
+}
+
+fn v2_retirement() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V2_RETIREMENT").is_some_and(|v| v == "1"))
+}
+
+static V2_RETIRE_DROPPED: AtomicU64 = AtomicU64::new(0);
+static V2_RETIRE_MERGED: AtomicU64 = AtomicU64::new(0);
+
+static RETIRE_DUPLICATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -89,6 +118,7 @@ enum Retired {
     Any(Box<dyn std::any::Any>),
     /// What a descriptor slot showed: 20,000 a frame, without a box each.
     Resource(ID3D12Resource),
+    IndexedResource(ID3D12Resource),
 }
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
@@ -463,8 +493,13 @@ fn sweep() {
     crate::residency::refresh();
     let emergency = crate::residency::take_reclaim_request();
     if emergency || crate::residency::critical_commit() {
+        trim_state_preludes();
         crate::pool::trim_idle();
         crate::shadow::trim_idle_snapshots();
+    }
+    report_state_preludes();
+    if v2_retirement() {
+        bury_v2_resources(FINISHED.load(Ordering::Acquire));
     }
     if emergency {
         crate::list::trim_idle_lists(true);
@@ -472,11 +507,13 @@ fn sweep() {
     if emergency || crate::residency::pressured() || crate::residency::critical_commit() {
         trim_spare_chunks();
     }
+    trim_list_uploads(if emergency { 0 } else { list_upload_budget() });
     #[cfg(feature = "diagnostics")]
     list_memory_probe();
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
+    crate::inplace::sweep_sections();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
 }
@@ -559,7 +596,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
+        .objects.push_back((started, Retired::Any(Box::new(object))));
 }
 
 /// [`retire`] for a resource.
@@ -572,7 +609,39 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    let object = if v2_retirement() {
+        let identity = object.as_raw() as usize;
+        match retired.resources.insert(identity, started, object) {
+            retirement::Insert::Kept => return,
+            retirement::Insert::Duplicate(object) => {
+                drop(retired);
+                V2_RETIRE_MERGED.fetch_add(1, Ordering::Relaxed);
+                drop(object);
+                return;
+            }
+            retirement::Insert::Unindexed(object) => object,
+        }
+    } else { object };
+    if coalesce_retired_resources() {
+        let key = (started, object.as_raw() as usize);
+        if retired.keys.contains(&key) {
+            // The first queue entry still holds the resource until at least
+            // this same horizon. Release only our duplicate COM reference,
+            // outside the queue lock (driver callbacks may take locks).
+            drop(retired);
+            RETIRE_DUPLICATES.fetch_add(1, Ordering::Relaxed);
+            drop(object);
+            return;
+        }
+        if retired.keys.try_reserve(1).is_ok() {
+            retired.keys.insert(key);
+            retired.objects.push_back((started, Retired::IndexedResource(object)));
+            return;
+        }
+        // No index allocation available: use the original retirement path.
+    }
+    retired.objects.push_back((started, Retired::Resource(object)));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -589,20 +658,74 @@ fn bury_lag() -> u64 {
     })
 }
 
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
+/// Drain the optional resource-only index by completed submission horizon.
+/// The configured lag is unchanged; only the incidental FIFO head-of-line
+/// delay is removed. The legacy generic retirement queue is independent.
+fn bury_v2_resources(finished: u64) {
+    let Some(through) = retirement::completed_through(finished, bury_lag()) else { return; };
+    // Bounded batches keep large COM release bursts off the mutex.
+    // If a backlog remains, later completions or the regular sweep
+    // drain it. Never advance the completion watermark to relieve OOM.
+    for _ in 0..16 {
+        let mut done = Vec::new();
+        {
+            let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            if !retired.resources.has_ready(through) { break; }
+            if done.try_reserve_exact(256).is_err() { break; }
+            retired.resources.take_ready(through, &mut done);
+        }
+        if done.is_empty() { break; }
+        V2_RETIRE_DROPPED.fetch_add(done.len() as u64, Ordering::Relaxed);
+        drop(done);
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = coarse_ms();
+        let last = LAST.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 5000 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            let pending = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).resources.len();
+            tracing::info!(pending, through, merged = V2_RETIRE_MERGED.load(Ordering::Relaxed),
+                released = V2_RETIRE_DROPPED.load(Ordering::Relaxed), "V2 resource retirement horizons");
+        }
+    }
+}
+
+/// Drain retired objects using the existing completion watermark and lag.
 fn bury(finished: u64) {
+    if v2_retirement() {
+        bury_v2_resources(finished);
+    }
     let finished = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+        let n = retired.objects.iter().take_while(|(at, _)| *at <= finished).count();
         if n == 0 {
             return;
         }
-        retired.drain(..n).collect()
+        let done: Vec<_> = retired.objects.drain(..n).collect();
+        for (at, object) in &done {
+            if let Retired::IndexedResource(resource) = object {
+                retired.keys.remove(&(*at, resource.as_raw() as usize));
+            }
+        }
+        done
     };
     drop(done);
+    #[cfg(feature = "diagnostics")]
+    if coalesce_retired_resources() {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = coarse_ms();
+        let last = LAST.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 5000 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            let (pending, indexed) = {
+                let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+                (retired.objects.len(), retired.keys.len())
+            };
+            tracing::info!(pending, indexed, duplicates = RETIRE_DUPLICATES.load(Ordering::Relaxed),
+                "resource retirement queue (same-horizon COM references coalesced)");
+        }
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -1296,12 +1419,31 @@ fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, cou
         return false;
     };
     let now = now_ms();
-    if now.saturating_sub(*made) < secs * 1000 {
+    if now.saturating_sub(*made) < secs.saturating_mul(1000) { return false; }
+    static PACED: OnceLock<bool> = OnceLock::new();
+    let paced = *PACED.get_or_init(|| std::env::var_os("VICTORY_PACED_ALLOCATOR_TRIM").is_some_and(|v| v == "1"));
+    let (age, rate) = if paced {
+        if crate::residency::critical_commit() { (secs, 64) }
+        else if crate::residency::pressured() { (secs.saturating_mul(2), 32) }
+        else { (secs.saturating_mul(4), 16) }
+    } else { (secs, u32::MAX) };
+    if now.saturating_sub(*made) < age * 1000 {
         return false;
     }
     let Some(host) = host() else {
         return false;
     };
+    if paced {
+        // Both normal lists and preludes share the same creation budget.
+        // Do not create replacement allocators in a burst just because
+        // hundreds crossed the same age threshold together.
+        static PACE: Mutex<(u64, u32)> = Mutex::new((0, 0));
+        let mut pace = PACE.lock().unwrap_or_else(|e| e.into_inner());
+        let second = now / 1000;
+        if pace.0 != second { *pace = (second, 0); }
+        if pace.1 >= rate { return false; }
+        pace.1 += 1;
+    }
     // SAFETY: plain object creation.
     let fresh: windows::core::Result<ID3D12CommandAllocator> =
         unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
@@ -1344,7 +1486,7 @@ pub(crate) struct HostList {
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Mutex<(Prelude, u64)>>>,
+    prelude: Mutex<Option<(Prelude, u64)>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1388,6 +1530,66 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+// Only completed, reset-safe HostLists donate state preludes. A list which
+// can be submitted again without a reset retains its own prelude as before.
+// Other users of make_prelude (card work, syncs) never enter this pool.
+static STATE_PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
+static STATE_PRELUDE_HITS: AtomicU64 = AtomicU64::new(0);
+static STATE_PRELUDE_RETURNS: AtomicU64 = AtomicU64::new(0);
+static STATE_PRELUDE_DROPS: AtomicU64 = AtomicU64::new(0);
+
+fn state_prelude_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STATE_PRELUDE_POOL").is_some_and(|v| v == "1"))
+}
+
+fn take_state_prelude(host: &Host) -> Option<(Prelude, u64)> {
+    // An already-owned, reset-safe prelude needs no new allocator. Even
+    // during pressure, consume it rather than allocate another one. Returns
+    // and emergency sweeps still release idle preludes under pressure.
+    if state_prelude_pool() {
+        let reused = STATE_PRELUDES.try_lock().ok().and_then(|mut pool| pool.pop());
+        if reused.is_some() {
+            STATE_PRELUDE_HITS.fetch_add(1, Ordering::Relaxed);
+            return reused;
+        }
+    }
+    host.make_prelude().map(|pair| (pair, now_ms()))
+}
+
+fn give_state_prelude(pair: (Prelude, u64)) {
+    STATE_PRELUDE_RETURNS.fetch_add(1, Ordering::Relaxed);
+    if !crate::residency::critical_commit() {
+        if let Ok(mut pool) = STATE_PRELUDES.try_lock() {
+            // Bound the idle count, not the (unknown) D3D12 allocator bytes.
+            if pool.len() < 32 && pool.try_reserve(1).is_ok() {
+                pool.push(pair);
+                return;
+            }
+        }
+    }
+    STATE_PRELUDE_DROPS.fetch_add(1, Ordering::Relaxed);
+    // No pool lock is held across a COM Release.
+    drop(pair);
+}
+
+fn trim_state_preludes() {
+    let gone = {
+        let Ok(mut pool) = STATE_PRELUDES.try_lock() else { return };
+        std::mem::take(&mut *pool)
+    };
+    STATE_PRELUDE_DROPS.fetch_add(gone.len() as u64, Ordering::Relaxed);
+    drop(gone);
+}
+
+fn report_state_preludes() {
+    if !state_prelude_pool() { return; }
+    let kept = STATE_PRELUDES.try_lock().ok().map(|pool| pool.len());
+    tracing::info!(?kept, reused = STATE_PRELUDE_HITS.load(Ordering::Relaxed),
+        returned = STATE_PRELUDE_RETURNS.load(Ordering::Relaxed),
+        released = STATE_PRELUDE_DROPS.load(Ordering::Relaxed), "state prelude pool");
+}
 
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
@@ -2158,6 +2360,8 @@ fn retry_buffer<T>(
                 crate::pool::trim_idle();
                 crate::shadow::trim_idle_snapshots();
                 trim_spare_chunks();
+                trim_list_uploads(0);
+                trim_state_preludes();
             }
             let retry = allocate();
             let attempt = RETRIES.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -2455,6 +2659,84 @@ enum Step {
     Placed(place::Placed),
 }
 
+// Derived from the AMD list-upload pool. Exact sizes avoid enlarging live
+// allocations on small-RAM hosts. No pooling on generic Deferred::drop:
+// only a successful reset of a completed list can publish these entries.
+struct HeldUpload {
+    buffer: ID3D12Resource,
+    mapped: Option<(usize, bool)>,
+    size: u64,
+}
+
+// SAFETY: the mapped pointer is stored as an integer; D3D12 resources are free-threaded.
+unsafe impl Send for HeldUpload {}
+
+static LIST_UPLOAD_POOL: Mutex<Vec<HeldUpload>> = Mutex::new(Vec::new());
+static LIST_UPLOAD_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn list_upload_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMD_UPLOAD_REUSE").is_some_and(|v| v == "1"))
+}
+
+fn list_upload_budget() -> u64 {
+    if !list_upload_reuse() || crate::residency::critical_commit() { 0 }
+    else if crate::residency::limited_host_ram() || crate::residency::pressured() { 64 << 20 }
+    else { 128 << 20 }
+}
+
+fn take_list_upload(size: u64, shared: bool) -> Option<(ID3D12Resource, *mut u8)> {
+    if list_upload_budget() == 0 { return None; }
+    let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let i = pool.iter().rposition(|u| u.size == size && u.mapped.is_some_and(|(_, kind)| kind == shared))?;
+    let entry = pool.swap_remove(i);
+    LIST_UPLOAD_STATS[0].fetch_add(1, Ordering::Relaxed);
+    let data = entry.mapped.expect("pooled upload is mapped").0 as *mut u8;
+    Some((entry.buffer, data))
+}
+
+fn give_list_uploads(entries: Vec<HeldUpload>) {
+    if entries.is_empty() { return; }
+    let budget = list_upload_budget();
+    let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bytes: u64 = pool.iter().map(|u| u.size).sum();
+    let mut gone = Vec::new();
+    for u in entries {
+        if u.mapped.is_some() && u.size <= 32 << 20 && bytes.saturating_add(u.size) <= budget
+            && pool.len() < 256 && references(&u.buffer) == 1
+        {
+            bytes += u.size;
+            LIST_UPLOAD_STATS[1].fetch_add(1, Ordering::Relaxed);
+            pool.push(u);
+        } else { gone.push(u); }
+    }
+    drop(pool);
+    drop(gone);
+}
+
+fn trim_list_uploads(budget: u64) {
+    let (gone, bytes, kept) = {
+        let Ok(mut pool) = LIST_UPLOAD_POOL.try_lock() else { return };
+        let mut bytes: u64 = pool.iter().map(|u| u.size).sum();
+        let mut n = 0;
+        while n < pool.len() && bytes > budget {
+            bytes -= pool[n].size;
+            n += 1;
+        }
+        let gone: Vec<_> = pool.drain(..n).collect();
+        (gone, bytes, pool.len())
+    };
+    let released: u64 = gone.iter().map(|u| u.size).sum();
+    LIST_UPLOAD_STATS[2].fetch_add(released, Ordering::Relaxed);
+    drop(gone);
+    #[cfg(feature = "diagnostics")]
+    if list_upload_reuse() && (kept != 0 || released != 0) {
+        tracing::info!(kept, bytes, released, hits = LIST_UPLOAD_STATS[0].load(Ordering::Relaxed),
+            returned = LIST_UPLOAD_STATS[1].load(Ordering::Relaxed), "AMD port: list upload pool");
+    }
+    let _ = (bytes, kept);
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2462,7 +2744,7 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
-    uploads: Vec<ID3D12Resource>,
+    uploads: Vec<HeldUpload>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
@@ -2515,7 +2797,47 @@ impl Deferred {
         ALIVE[6].fetch_add(1, Ordering::Relaxed);
         ALIVE[7].fetch_add(size, Ordering::Relaxed);
         self.upload_bytes += size;
-        self.uploads.push(buffer);
+        self.uploads.push(HeldUpload { buffer, mapped: None, size });
+    }
+
+    fn hold_reusable_upload(&mut self, buffer: ID3D12Resource, size: u64, data: *mut u8, shared: bool) {
+        self.hold_upload(buffer, size);
+        if list_upload_reuse() {
+            self.uploads.last_mut().expect("upload just held").mapped = Some((data as usize, shared));
+        }
+    }
+
+    fn take_uploads_for_reset(&mut self) -> Vec<HeldUpload> {
+        if !list_upload_reuse() { return Vec::new(); }
+        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        self.upload_bytes = 0;
+        std::mem::take(&mut self.uploads)
+    }
+
+    /// Reset all recording-specific state while retaining bounded CPU
+    /// metadata capacity. Native references and upload accounting are
+    /// released at the same completed-list reset point as before.
+    fn reset_metadata(&mut self) {
+        give_chunks(std::mem::take(&mut self.plane_uploads));
+        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        self.upload_bytes = 0;
+        // Retain at most 256 entries per container. Large bursts must not
+        // permanently increase the memory of every pooled command list.
+        macro_rules! clear_bounded {
+            ($($field:ident),+ $(,)?) => { $(
+                if self.$field.capacity() > 256 {
+                    self.$field = Default::default();
+                } else {
+                    self.$field.clear();
+                }
+            )+ };
+        }
+        clear_bounded!(copies, uploads, kept, bound, refreshed, gpu_written,
+            filled, textures, writes, backs, back_wanted, texture_backs);
+        self.budget_zeroed = false;
+        self.indirect_readable = 0;
     }
 
     /// The steps recorded last write title memory: what was brought up to
@@ -2525,6 +2847,11 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
     }
+}
+
+fn reuse_deferred_metadata() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DEFERRED_METADATA_REUSE").is_some_and(|v| v == "1"))
 }
 
 impl Drop for Deferred {
@@ -2836,6 +3163,32 @@ fn late_writes() -> bool {
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 
+/// Ordered declaration aggregation by exact host-copy identity. Do not
+/// merge aliases or interval overlaps here: the exact declaration keys
+/// are also used by snapshot retirement. First occurrence order is kept.
+/// In the relay path the per-flight keys remain untouched for retirement.
+#[derive(Default)]
+struct LandingRanges {
+    copies: Vec<Declared>,
+    places: ByCopy<usize>,
+    seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+}
+
+impl LandingRanges {
+    fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, ranges: &[(usize, usize)], dedup: bool) {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let i = *self.places.entry(key).or_insert_with(|| {
+            self.copies.push((shadow.clone(), Vec::new()));
+            self.copies.len() - 1
+        });
+        if dedup {
+            self.copies[i].1.extend(ranges.iter().copied().filter(|&(from, to)| self.seen.insert((key, from, to))));
+        } else {
+            self.copies[i].1.extend_from_slice(ranges);
+        }
+    }
+}
+
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
@@ -2960,14 +3313,20 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // Compact the sorted intervals in place; retain the backing allocation
+    // of the flight's range index rather than allocating a second Vec at
+    // every submission. The exact same union is produced.
+    let mut used = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if used != 0 && from <= ranges[used - 1].1 {
+            ranges[used - 1].1 = ranges[used - 1].1.max(to);
+        } else {
+            ranges[used] = (from, to);
+            used += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(used);
 }
 
 /// Whether anything is in the air.
@@ -3944,6 +4303,29 @@ mod late_tests {
         assert!(!continues((usize::MAX - 8, 0, 8), (0, 8, 8)));
     }
 
+    #[test]
+    fn in_place_range_union_matches_point_coverage() {
+        let mut ranges = Vec::with_capacity(128);
+        let mut covered = [false; 128];
+        let mut state = 29usize;
+        for _ in 0..64 {
+            let mut more = Vec::new();
+            for _ in 0..12 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let from = state % 128;
+                let to = (from + ((state >> 12) % 16)).min(128);
+                covered[from..to].fill(true);
+                more.push((from, to));
+            }
+            join_ranges(&mut ranges, more);
+            assert!(ranges.windows(2).all(|w| w[0].1 < w[1].0));
+            for (at, expected) in covered.iter().enumerate() {
+                assert_eq!(touches(&ranges, at, at + 1), *expected);
+            }
+        }
+        assert!(ranges.capacity() >= 128);
+    }
+
     /// Ranges are found by what they hold, not by where they start, and a
     /// range that only touches another's end does not touch it.
     #[test]
@@ -4259,9 +4641,11 @@ impl Host {
 
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
-        // SAFETY: plain object creation.
-        let made: windows::core::Result<Prelude> = unsafe {
-            (|| {
+        // Retry creation only, before any state transitions have been recorded.
+        // A failed Close is never followed by Reset on that failed list.
+        let made: windows::core::Result<Prelude> = retry_buffer("prelude", 0, || {
+            // SAFETY: plain object creation; each attempt owns a fresh pair.
+            unsafe {
                 let allocator: ID3D12CommandAllocator =
                     self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                 let list: ID3D12GraphicsCommandList =
@@ -4269,8 +4653,8 @@ impl Host {
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
-            })()
-        };
+            }
+        });
         LISTS[1].fetch_add(1, Ordering::Relaxed);
         match made {
             Ok(prelude) => Some(prelude),
@@ -4293,10 +4677,11 @@ impl Host {
                 &allocator,
                 None,
             )?;
-            let prelude = OnceLock::new();
-            if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude().map(|p| Mutex::new((p, now_ms()))));
-            }
+            let prelude = Mutex::new(if lazy_prelude() || state_prelude_pool() {
+                None
+            } else {
+                take_state_prelude(self)
+            });
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
@@ -5116,16 +5501,14 @@ impl Host {
                 }
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)
-                let mut back: Vec<Declared> = Vec::new();
+                let mut back = LandingRanges::default();
                 for flight in &flights {
                     for (shadow, ranges) in flight.back.iter().filter(|(shadow, _)| !shadow.carded()) {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => all.extend_from_slice(ranges),
-                            None => back.push((shadow.clone(), ranges.clone())),
-                        }
+                        back.add(shadow, ranges, false);
                     }
                 }
-                let mut hand_back = relay_hand_back(&back);
+                let mut hand_back = relay_hand_back(&back.copies);
+                drop(back);
                 stage.next("landing: copies in the card's memory");
                 self.relay_card_back(&plans, fetch, &mut || {
                     if crate::land::on() {
@@ -5139,9 +5522,19 @@ impl Host {
                 let finishing = std::time::Instant::now();
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.
-                for flight in &flights {
-                    for (shadow, ranges) in &flight.back {
-                        shadow.copy_back_done(ranges);
+                if crate::shadow::batch_snapshot_retire() {
+                    let mut returned = crate::shadow::SnapshotReturns::new();
+                    for flight in &flights {
+                        for (shadow, ranges) in &flight.back {
+                            shadow.copy_back_done_batched(ranges, &mut returned);
+                        }
+                    }
+                    returned.finish();
+                } else {
+                    for flight in &flights {
+                        for (shadow, ranges) in &flight.back {
+                            shadow.copy_back_done(ranges);
+                        }
                     }
                 }
                 crate::land::spent(crate::land::stat::DONE, finishing);
@@ -5609,7 +6002,7 @@ impl Host {
                 submitting(3, flights);
                 let copying = std::time::Instant::now();
                 let mut seen = std::collections::HashSet::new();
-                let mut back: Vec<Declared> = Vec::new();
+                let mut back = LandingRanges::default();
                 for item in &items {
                     let Late::Run(flight) = item else {
                         continue;
@@ -5618,19 +6011,12 @@ impl Host {
                         self.card_back(card, submitted, &mut seen);
                     }
                     for (shadow, ranges) in &flight.back {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => {
-                                for range in ranges {
-                                    if !all.contains(range) {
-                                        all.push(*range);
-                                    }
-                                }
-                            }
-                            None => back.push((shadow.clone(), ranges.clone())),
-                        }
+                        // declared_writes supplies exact keys once per
+                        // flight; retain one occurrence across this settle.
+                        back.add(shadow, ranges, true);
                     }
                 }
-                hand_back(&back);
+                hand_back(&back.copies);
                 COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
             // In the order given: what tells the title the card is done.
@@ -5943,6 +6329,12 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        #[cfg(feature = "diagnostics")]
+        if crate::gpu_write_journal::enabled() {
+            let ranges = declared.iter().flat_map(|(_, ranges)| ranges.iter().copied())
+                .chain(picked.written.iter().map(|(_, at, len)| (*at, at.saturating_add(*len))));
+            crate::gpu_write_journal::observe(this_submission, submissions().1, ranges);
+        }
         let card = self.card_before(&declared, &picked, flown);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
@@ -6617,7 +7009,16 @@ impl HostList {
         self._alive.used();
         self.broken.store(false, Ordering::Release);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        let reusable_uploads = {
+            let mut deferred = self.deferred();
+            let uploads = deferred.take_uploads_for_reset();
+            if reuse_deferred_metadata() && !crate::residency::commit_short() {
+                deferred.reset_metadata();
+            } else {
+                *deferred = Deferred::default();
+            }
+            uploads
+        };
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6636,17 +7037,25 @@ impl HostList {
         }
         // With [`allocator_trim`] an old allocator is taken anew here, where
         // it holds nothing that runs.
-        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-        let (allocator, made) = &mut *allocator;
-        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
-        // SAFETY: the list is not executing; a fresh allocator is new and
-        // empty.
-        let reset = unsafe {
-            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| self.list.Reset(&*allocator, None))
+        let reset = {
+            let mut held = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            let (allocator, made) = &mut *held;
+            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
+            // SAFETY: the list is not executing; a fresh allocator is new and empty.
+            unsafe {
+                (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| self.list.Reset(&*allocator, None))
+            }
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        // Same completion guarantee as this list's allocator reset above.
+        // Detach only here, never merely because a prelude looks idle.
+        if state_prelude_pool() {
+            let pair = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(pair) = pair { give_state_prelude(pair); }
+        }
+        give_list_uploads(reusable_uploads);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -6997,24 +7406,26 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() {
             return None;
         }
-        let Some(held) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()).map(|p| Mutex::new((p, now_ms()))))
-            .as_ref()
-        else {
+        let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            *held = host().and_then(take_state_prelude);
+        }
+        let Some(((allocator, list), made)) = held.as_mut() else {
             fail(format_args!("no host list for a state prelude"));
         };
-        let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
-        let ((allocator, list), made) = &mut *held;
         // With [`allocator_trim`] an old allocator is taken anew here, before
         // the prelude records again.
         let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
         let (allocator, list) = (&*allocator, &*list);
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live. A fresh allocator is new and empty.
+        // Distinguish allocator Reset, list Reset and Close: all used to
+        // collapse into the same error. Do not retry a partly recorded list
+        // after Close failure or publish a submission without its barriers.
         let recorded = unsafe {
-            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
-                list.Reset(allocator, None)?;
+            (|| -> Result<(), (&'static str, windows::core::Error)> {
+                if !fresh { allocator.Reset().map_err(|e| ("allocator Reset", e))?; }
+                list.Reset(allocator, None).map_err(|e| ("list Reset", e))?;
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
@@ -7024,11 +7435,14 @@ impl HostList {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
-                list.Close()
-            })
+                list.Close().map_err(|e| ("list Close", e))
+            })()
         };
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
+        if let Err((stage, e)) = recorded {
+            crate::residency::allocation_error(&e);
+            tracing::error!(stage, barriers = barriers.len(), to_copy = to_copy.len(),
+                twins = syncs.len(), error = %e, "state prelude recording failed");
+            fail(format_args!("a host state prelude failed at {stage} ({e})"));
         }
         list.cast().ok()
     }
@@ -7249,12 +7663,19 @@ impl HostList {
     /// A mapped upload buffer of `size` bytes, alive until the list is
     /// reset.
     ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// Completed list uploads can be reused with VICTORY_AMD_UPLOAD_REUSE.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
-        name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        let shared = card_steps::stage() > 1;
+        let (buffer, data) = match take_list_upload(size, shared) {
+            Some(entry) => entry,
+            None => {
+                let (buffer, data) = if shared { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+                name(&buffer, || format!("list upload {size:#x}"));
+                (buffer, data)
+            }
+        };
+        self.deferred().hold_reusable_upload(buffer.clone(), size, data, shared);
         Some((buffer, data))
     }
 

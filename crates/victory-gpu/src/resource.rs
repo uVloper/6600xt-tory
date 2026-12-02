@@ -2068,13 +2068,19 @@ pub(crate) fn let_go_idle() {
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
     // With a limit, the longest idle first.
+    static STALE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let stale_on = *STALE_ON.get_or_init(|| std::env::var_os("VICTORY_AMD_STALE_TEXTURES").is_some_and(|v| v == "1"));
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            if used != 0 && fills(&r.desc)
+                && (crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                    || (stale_on && r.host.placed.load(Relaxed)
+                        && crate::host::long_ago(used, 5000, IDLE_FRAMES)))
+            {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
@@ -2096,6 +2102,8 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
+    let mut stale_checks = 0usize;
+    let mut stale_bytes = 0u64;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
@@ -2110,13 +2118,23 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) {
             continue;
         }
+        // AMD's stale placed-texture policy, with a bounded number of VM queries.
+        let stale = stale_on && idle_ms > 5000 && stale_checks < 1024
+            && r.host.placed.load(Relaxed)
+            && crate::host::long_ago(used, 5000, IDLE_FRAMES)
+            && !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+            && { stale_checks += 1; !crate::texture::committed(r.data().cast_const(), 1) };
+        let idle_here = if stale { 5000 } else { idle_ms };
+        if !crate::host::long_ago(used, idle_here, IDLE_FRAMES) || crate::texture::host_wrote(at) { continue; }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES)
+                    && (!stale || (r.host.placed.load(Relaxed)
+                        && !crate::texture::committed(r.data().cast_const(), 1)))
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -2131,6 +2149,7 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            if stale { stale_bytes = stale_bytes.saturating_add(host.bytes); }
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -2141,6 +2160,9 @@ pub(crate) fn let_go_idle() {
             }
             crate::host::retire(host);
         }
+    }
+    if stale_bytes != 0 {
+        tracing::info!(bytes = stale_bytes, "AMD port: stale placed textures selected for fence retirement");
     }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);

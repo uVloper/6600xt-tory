@@ -300,6 +300,7 @@ pub(crate) fn sync_heaps() {
         return;
     }
     let started = std::time::Instant::now();
+    let batch_reads = batch_descriptor_reads();
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
     let mut spent = [0u64; 3];
@@ -327,6 +328,21 @@ pub(crate) fn sync_heaps() {
         for buffer in held {
             crate::host::retire_resource(buffer);
         }
+    }
+    let remapped = crate::shadow::take_remapped_section_windows();
+    if !remapped.is_empty() {
+        use windows::core::Interface;
+        let dead: std::collections::HashSet<usize> = remapped.iter().map(|b| b.as_raw() as usize).collect();
+        let mut rebound = 0;
+        for &(start, _, at) in heaps.iter() {
+            // SAFETY: registry read lock keeps this heap live.
+            let heap = unsafe { &*(at as *const Heap) };
+            if let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) {
+                rebound += host.rebind_section_views(&dead, start, u64::from(step));
+            }
+        }
+        tracing::info!(resources = dead.len(), rebound, "section port: remapped title descriptors rebound");
+        for buffer in remapped { crate::host::retire_resource(buffer); }
     }
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
@@ -374,82 +390,83 @@ pub(crate) fn sync_heaps() {
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
         let began = std::time::Instant::now();
+        // No changed records: do not initialize the mirror or its workers.
+        if parts.is_empty() { continue; }
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(SYNC_PAGES).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
-            let mut page_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
-            for &(from, to) in parts.chunks(SYNC_PAGES).nth(n).unwrap_or_default() {
-                // The page's records are read through the kernel, into a
-                // copy: a page the title unmaps meanwhile fails the read
-                // where 2,048 reads in place would fault.
-                page_bytes.resize(to - from, 0);
-                if !crate::host::read_into(from as *const u8, &mut page_bytes) {
-                    continue;
-                }
-                out.pages += 1;
-                out.views += u64::from(crate::watch::guarded(from, to));
-                out.bytes += (to - from) as u64;
-                let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
-                let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
-                let Some(records) = page_bytes.get((start + first * step) as usize - from..) else {
-                    continue;
-                };
-                let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
-                out.looked += count;
-                // Only the records that are not the ones last seen
-                // there (`host::Copied::changes`).
-                changed.clear();
-                // SAFETY: the parts are ranges of the heap apart from one
-                // another, and only records that lie whole in one are its.
-                unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
-                for &index in &changed {
-                    let at = (u64::from(index) - first) as usize * step as usize;
-                    let word = |n: usize| {
-                        records
-                            .get(at + 4 * n..at + 4 * n + 4)
-                            .and_then(|b| b.try_into().ok())
-                            .map_or(0, u32::from_le_bytes)
+            let read_stats = read_sync_parts(
+                parts.chunks(SYNC_PAGES).nth(n).unwrap_or_default(),
+                batch_reads,
+                |from, bytes| crate::host::read_into(from as *const u8, bytes),
+                |from, to, page_bytes| {
+                    out.pages += 1;
+                    out.views += u64::from(crate::watch::guarded(from, to));
+                    out.bytes += (to - from) as u64;
+                    let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+                    // A record that straddles the range's ends is left
+                    // to the range that holds its first byte.
+                    let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
+                    let Some(records) = page_bytes.get((start + first * step) as usize - from..) else {
+                        return;
                     };
-                    if !samplers && word(0) == VIEW_TAG {
-                        // A draw's own table: the draw makes what it
-                        // reads of it (`draw.rs` `tables`).
-                        if host.copied_tabled(index, frame) {
-                            out.tabled += 1;
+                    let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
+                    out.looked += count;
+                    // Only the records that are not the ones last seen
+                    // there (`host::Copied::changes`).
+                    changed.clear();
+                    // SAFETY: the parts are ranges of the heap apart from one
+                    // another, and only records that lie whole in one are its.
+                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                    for &index in &changed {
+                        let at = (u64::from(index) - first) as usize * step as usize;
+                        let word = |n: usize| {
+                            records
+                                .get(at + 4 * n..at + 4 * n + 4)
+                                .and_then(|b| b.try_into().ok())
+                                .map_or(0, u32::from_le_bytes)
+                        };
+                        if !samplers && word(0) == VIEW_TAG {
+                            // A draw's own table: the draw makes what it
+                            // reads of it (`draw.rs` `tables`).
+                            if host.copied_tabled(index, frame) {
+                                out.tabled += 1;
+                                continue;
+                            }
+                            // Buffer views and placed textures get no host
+                            // slot from this anyway, they wait for a draw
+                            // or a pass: noted some frames on, unless a
+                            // draw's table turns out to hold them.
+                            if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                                out.wait.push(index);
+                                continue;
+                            }
+                        }
+                        // No view, in a slot that shows none: nothing to make or
+                        // unmake (32,000 of 41,000 a frame on the water, run
+                        // b2-water).
+                        if word(0) != VIEW_TAG && host.shows_none(index) {
+                            out.nothing += 1;
                             continue;
                         }
-                        // Buffer views and placed textures get no host
-                        // slot from this anyway, they wait for a draw
-                        // or a pass: noted some frames on, unless a
-                        // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
-                            out.wait.push(index);
-                            continue;
-                        }
+                        out.make.push(index);
+                        out.kinds[if samplers {
+                            3
+                        } else if word(0) != VIEW_TAG {
+                            0
+                        } else if word(2) >> KIND_SHIFT == 0 {
+                            1
+                        } else {
+                            2
+                        }] += 1;
                     }
-                    // No view, in a slot that shows none: nothing to make or
-                    // unmake (32,000 of 41,000 a frame on the water, run
-                    // b2-water).
-                    if word(0) != VIEW_TAG && host.shows_none(index) {
-                        out.nothing += 1;
-                        continue;
-                    }
-                    out.make.push(index);
-                    out.kinds[if samplers {
-                        3
-                    } else if word(0) != VIEW_TAG {
-                        0
-                    } else if word(2) >> KIND_SHIFT == 0 {
-                        1
-                    } else {
-                        2
-                    }] += 1;
-                }
-            }
+                },
+            );
+            SYNC_READS[0].fetch_add(read_stats.0, Relaxed);
+            SYNC_READS[1].fetch_add(read_stats.1, Relaxed);
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         drop(copied);
@@ -500,6 +517,116 @@ pub(crate) fn sync_heaps() {
 #[cfg(windows)]
 static SYNCED_KINDS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Opt-in: group adjacent dirty ranges into one checked read. Preserve the
+/// old per-range comparisons and never bridge an untracked gap.
+#[cfg(windows)]
+fn batch_descriptor_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BATCH_DESCRIPTOR_READS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+static SYNC_READS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Return (read attempts, failed multi-range attempts). A failed read may
+/// partially fill its buffer; never consume that data. Retry each original
+/// range independently, preserving the existing unreadable-range behavior.
+#[cfg(any(windows, test))]
+fn read_sync_parts(
+    parts: &[(usize, usize)],
+    batch: bool,
+    mut read: impl FnMut(usize, &mut [u8]) -> bool,
+    mut consume: impl FnMut(usize, usize, &[u8]),
+) -> (u64, u64) {
+    const MAX_BATCH: usize = 512 << 10;
+    let mut bytes = Vec::new();
+    let (mut attempts, mut failed_batches) = (0, 0);
+    let mut i = 0;
+    while i < parts.len() {
+        let (from, mut to) = parts[i];
+        let mut j = i + 1;
+        while batch && j < parts.len() && parts[j].0 == to
+            && parts[j].1.saturating_sub(from) <= MAX_BATCH
+        {
+            to = parts[j].1;
+            j += 1;
+        }
+        // Fall back to individual reads if a larger buffer cannot be reserved.
+        if j > i + 1 && bytes.try_reserve((to - from).saturating_sub(bytes.len())).is_ok() {
+            bytes.resize(to - from, 0);
+            attempts += 1;
+            if read(from, &mut bytes) {
+                for &(a, b) in &parts[i..j] {
+                    consume(a, b, &bytes[a - from..b - from]);
+                }
+                i = j;
+                continue;
+            }
+            failed_batches += 1;
+        }
+        for &(a, b) in &parts[i..j] {
+            if bytes.try_reserve((b - a).saturating_sub(bytes.len())).is_err() {
+                // Preserve the existing failed-read policy; do not compare
+                // a synthetic zero record with the last successful record.
+                continue;
+            }
+            bytes.resize(b - a, 0);
+            attempts += 1;
+            if read(a, &mut bytes) {
+                consume(a, b, &bytes);
+            }
+        }
+        i = j;
+    }
+    (attempts, failed_batches)
+}
+
+#[cfg(test)]
+mod sync_read_tests {
+    use super::read_sync_parts;
+
+    #[test]
+    fn adjacent_ranges_share_reads_but_gaps_do_not() {
+        let ranges = [(0, 4), (4, 8), (12, 16)];
+        let run = |batch| {
+            let mut seen = Vec::new();
+            let stats = read_sync_parts(&ranges, batch, |at, dst| {
+                for (i, byte) in dst.iter_mut().enumerate() { *byte = (at + i) as u8; }
+                true
+            }, |a, b, bytes| seen.push((a, b, bytes.to_vec())));
+            (stats, seen)
+        };
+        let (serial, expected) = run(false);
+        let (batched, actual) = run(true);
+        assert_eq!(serial, (3, 0));
+        assert_eq!(batched, (2, 0));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn failed_batch_never_consumes_partial_bytes_and_retries_original_ranges() {
+        let mut seen = Vec::new();
+        let stats = read_sync_parts(&[(0, 4), (4, 8), (8, 12)], true,
+            |at, bytes| {
+                bytes.fill(99);
+                if bytes.len() > 4 || at == 4 { return false; }
+                bytes.fill(at as u8);
+                true
+            }, |a, _, bytes| seen.push((a, bytes.to_vec())));
+        assert_eq!(stats, (4, 1));
+        assert_eq!(seen, vec![(0, vec![0; 4]), (8, vec![8; 4])]);
+    }
+
+    #[test]
+    fn maximum_batch_size_is_bounded() {
+        let mut lengths = Vec::new();
+        let stats = read_sync_parts(&[(0, 512 << 10), (512 << 10, 513 << 10)], true,
+            |_, bytes| { lengths.push(bytes.len()); true }, |_, _, _| {});
+        assert_eq!(stats, (2, 0));
+        assert_eq!(lengths, vec![512 << 10, 1 << 10]);
+    }
+}
+
 /// What a thread found on its pages of a heap, for [`sync_heaps`].
 #[cfg(windows)]
 #[derive(Default)]
@@ -542,6 +669,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    host::sparse_records_line();
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
@@ -554,9 +682,12 @@ pub(crate) fn sync_line(frames: f64) {
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    let [read_attempts, failed_batches] = [0, 1].map(|i| SYNC_READS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if pages == 0 {
         return;
     }
+    tracing::info!(batch = batch_descriptor_reads(), reads_per_frame = read_attempts as f64 / frames,
+        failed_batches_per_frame = failed_batches as f64 / frames, "descriptor sync read batches");
     tracing::info!(
         "descriptor records the title copied into its heap as bytes (VICTORY_HEAP_SYNC=0: not looked for): per frame \
          {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.1} new ones of \
@@ -630,16 +761,38 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
+/// A dynamic descriptor range belongs to one host heap generation. The
+/// title's Heap pointer alone can name another heap after release/reuse.
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(first, n);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DynamicRange {
+    pub(crate) heap: usize,
+    pub(crate) generation: u64,
+    pub(crate) first: u32,
+    pub(crate) count: u32,
+}
+
+/// Return one recording's ranges under the registry lifetime lock. Only
+/// detached lists which have completed on the GPU request early clearing.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(ranges: &[DynamicRange], detached_completed: bool) {
+    static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static CLEAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let clear = detached_completed && *CLEAR.get_or_init(|| std::env::var_os("VICTORY_V2_DESCRIPTOR_RETIRE").is_some_and(|v| v == "1"));
+    let batch = *BATCH.get_or_init(|| std::env::var_os("VICTORY_BATCH_DESCRIPTOR_RELEASE").is_some_and(|v| v == "1"));
+    for group in ranges.chunk_by(|a, b| a.heap == b.heap && a.generation == b.generation) {
+        for ranges in group.chunks(if batch { 256 } else { 1 }) {
+            let heap = ranges[0].heap;
+            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+            if heaps.iter().any(|&(_, _, h)| h == heap)
+                // SAFETY: registered heaps stay live under the registry lock.
+                && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+                && host.generation() == ranges[0].generation
+            {
+                if batch || clear { host.release_many(ranges, clear); }
+                else { host.release(ranges[0]); }
+            }
+        }
     }
 }
 

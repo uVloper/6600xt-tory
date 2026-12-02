@@ -24,6 +24,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+mod coverage;
+use coverage::PendingWrites;
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -52,7 +55,7 @@ pub(crate) struct Shadow {
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
-    pending: Mutex<Vec<(usize, usize)>>,
+    pending: Mutex<PendingWrites>,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -103,6 +106,7 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    section_backed: bool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -242,6 +246,7 @@ fn card_limits() -> (u64, u64) {
             vram_budget_mb = vram_budget.map(|b| b >> 20),
             card_buffers_min_kb = min_bytes >> 10,
             card_buffers_max_mb = max_bytes >> 20,
+            card_small_quota_mb = card_small_quota() >> 20,
             "card buffer limits"
         );
         (min_bytes, max_bytes)
@@ -250,6 +255,18 @@ fn card_limits() -> (u64, u64) {
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const CARD_SMALL_LIMIT: u64 = 16 << 20;
+static CARD_SMALL_BYTES: AtomicU64 = AtomicU64::new(0);
+static CARD_SMALL_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+fn card_small_quota() -> u64 {
+    static QUOTA: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *QUOTA.get_or_init(|| {
+        if card_all() { return 0; }
+        std::env::var("VICTORY_CARD_SMALL_MB").ok().and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0).min(512) << 20
+    })
+}
 
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
@@ -304,7 +321,19 @@ pub(crate) fn card_room_kept() -> u64 {
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    let cap = card_limits().1.min(SEEN);
+    let quota = card_small_quota().min(cap);
+    let live = CARD_BYTES[0].load(Ordering::Relaxed);
+    let refused = CARD_REFUSED[1].load(Ordering::Relaxed);
+    if quota == 0 { return cap.saturating_sub(live.saturating_add(refused)); }
+    let small = CARD_SMALL_BYTES.load(Ordering::Relaxed);
+    let small_refused = CARD_SMALL_REFUSED.load(Ordering::Relaxed);
+    // Rejections of small mirrors must not give away the space reserved
+    // for the large mirrors that avoid the bulk of the CPU scanning.
+    let large_room = (cap - quota).saturating_sub(live.saturating_sub(small))
+        .saturating_sub(refused.saturating_sub(small_refused));
+    let small_room = quota.saturating_sub(small).saturating_sub(small_refused);
+    (large_room + small_room).min(cap.saturating_sub(live))
 }
 
 /// The copies in the card's memory.
@@ -397,7 +426,9 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // shrinks by the copies' bytes, at most `card_limits`' second number.
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
-    let hundredths = if card_room_kept_on() { 97 } else { 80 };
+    let quota = card_small_quota().min(most);
+    let small = quota != 0 && size < CARD_SMALL_LIMIT;
+    let hundredths = if card_room_kept_on() { if small { 90 } else { 97 } } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * hundredths
     {
@@ -406,6 +437,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         // 32nd.
         let n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
         let bytes = CARD_REFUSED[1].fetch_add(size, Ordering::Relaxed) + size;
+        if small { CARD_SMALL_REFUSED.fetch_add(size, Ordering::Relaxed); }
         if n <= 64 || n.is_multiple_of(32) {
             tracing::info!(
                 "no card copy for a title buffer of {} KiB: the card has {} MB in use of a budget of {} MB and a copy is made up to \
@@ -423,13 +455,19 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
+    if small && CARD_SMALL_BYTES.fetch_add(size, Ordering::Relaxed).saturating_add(size) > quota {
+        CARD_SMALL_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed).saturating_add(size) > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        if small { CARD_SMALL_BYTES.fetch_sub(size, Ordering::Relaxed); }
         return None;
     }
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        if small { CARD_SMALL_BYTES.fetch_sub(size, Ordering::Relaxed); }
     }
     buffer
 }
@@ -1006,6 +1044,15 @@ impl Flights {
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime feature check confirmed AVX2 support.
+        return unsafe { merge_piece_avx2(now, held, title) };
+    }
+    merge_piece_scalar(now, held, title)
+}
+
+fn merge_piece_scalar(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     let mut differs = 0u8;
     for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
         let wrote = if *n != *h { 0xffu8 } else { 0 };
@@ -1015,6 +1062,85 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
         *h = (*h & !wrote) | (*n & wrote);
     }
     differs != 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    use std::arch::x86_64::*;
+
+    let n = now.len().min(held.len()).min(title.len());
+    let mut i = 0usize;
+    let mut any_diff = false;
+    let np = now.as_ptr();
+    let hp = held.as_mut_ptr();
+    let tp = title.as_mut_ptr();
+
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n` keeps all unaligned 32-byte loads/stores in bounds.
+        unsafe {
+            let v_n = _mm256_loadu_si256(np.add(i).cast::<__m256i>());
+            let v_h = _mm256_loadu_si256(hp.add(i).cast::<__m256i>());
+            let eq = _mm256_cmpeq_epi8(v_n, v_h);
+            if _mm256_movemask_epi8(eq) == -1 {
+                i += 32;
+                continue;
+            }
+            let v_t = _mm256_loadu_si256(tp.add(i).cast::<__m256i>());
+            let merged = _mm256_blendv_epi8(v_n, v_t, eq);
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(merged, v_t)) != -1 {
+                _mm256_storeu_si256(tp.add(i).cast::<__m256i>(), merged);
+                any_diff = true;
+            }
+            _mm256_storeu_si256(hp.add(i).cast::<__m256i>(), v_n);
+        }
+        i += 32;
+    }
+    if i < n {
+        any_diff |= merge_piece_scalar(&now[i..n], &mut held[i..n], &mut title[i..n]);
+    }
+    any_diff
+}
+
+#[cfg(test)]
+mod merge_piece_tests {
+    use super::{merge_piece, merge_piece_scalar};
+
+    #[test]
+    fn avx2_merge_piece_matches_scalar_across_lengths_and_patterns() {
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 32) as u8
+        };
+        for len in [0, 1, 7, 15, 31, 32, 33, 63, 64, 65, 127, 256, 4096] {
+            for pattern in 0..6 {
+                let held0: Vec<u8> = (0..len).map(|_| next_u8()).collect();
+                let mut now = held0.clone();
+                let mut title0 = held0.clone();
+                for k in 0..len {
+                    let r = next_u8();
+                    if pattern == 1 || (pattern >= 3 && r < 24) {
+                        now[k] = now[k].wrapping_add(3);
+                    }
+                    if pattern == 2 || (pattern >= 4 && (r & 0xF0) == 0x30) {
+                        title0[k] = title0[k].wrapping_add(9);
+                    }
+                    if pattern == 5 && (r & 0x07) == 0 {
+                        let v = held0[k].wrapping_add(5);
+                        now[k] = v;
+                        title0[k] = v;
+                    }
+                }
+                let (mut h1, mut t1) = (held0.clone(), title0.clone());
+                let (mut h2, mut t2) = (held0.clone(), title0.clone());
+                assert_eq!(merge_piece_scalar(&now, &mut h1, &mut t1), merge_piece(&now, &mut h2, &mut t2));
+                assert_eq!((&h1, &t1), (&h2, &t2));
+            }
+        }
+    }
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
@@ -1038,6 +1164,104 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
         out.push((at, to));
     }
     out
+}
+
+/// Original subtraction, retained for small batches and degenerate spans.
+fn snapshot_parts_pairwise(
+    range: (usize, usize),
+    pending: &[(usize, usize)],
+    inside: impl Fn((usize, usize)) -> (usize, usize),
+) -> Vec<(usize, usize)> {
+    let mut parts = vec![range];
+    for &span in pending {
+        let (a, e) = inside(span);
+        let mut rest = Vec::with_capacity(parts.len() + 1);
+        for (from, to) in parts {
+            if e <= from || a >= to {
+                rest.push((from, to));
+                continue;
+            }
+            if from < a {
+                rest.push((from, a));
+            }
+            if e < to {
+                rest.push((e, to));
+            }
+        }
+        parts = rest;
+        if parts.is_empty() {
+            break;
+        }
+    }
+    parts
+}
+
+/// Compute the uncovered snapshot intervals without repeatedly rebuilding
+/// the remaining ranges. Keep the exact old boundaries for empty spans,
+/// which can split an interval despite containing no bytes.
+fn snapshot_parts(
+    range: (usize, usize),
+    pending: &[(usize, usize)],
+    inside: impl Fn((usize, usize)) -> (usize, usize),
+) -> Vec<(usize, usize)> {
+    let (from, to) = range;
+    if pending.len() < 32 || from >= to {
+        return snapshot_parts_pairwise(range, pending, inside);
+    }
+    let mut skip = Vec::new();
+    for &span in pending {
+        let (a, b) = inside(span);
+        if b <= from || a >= to {
+            continue;
+        }
+        if a >= b {
+            return snapshot_parts_pairwise(range, pending, inside);
+        }
+        if a <= from && b >= to {
+            return Vec::new();
+        }
+        skip.push((a, b));
+    }
+    outside(from, to, skip)
+}
+
+#[cfg(test)]
+mod snapshot_sweep_tests {
+    use super::{snapshot_parts, snapshot_parts_pairwise};
+
+    #[test]
+    fn snapshot_sweep_matches_pairwise() {
+        let mut seed = 123456789u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize
+        };
+        for count in [0, 1, 31, 32, 33, 128, 1024, 2800] {
+            for _ in 0..32 {
+                let pending: Vec<_> = (0..count).map(|_| {
+                    let a = next() % 32768;
+                    (a, a + 1 + next() % 256)
+                }).collect();
+                let inside = |(a, b): (usize, usize)| (a.clamp(32, 32700), b.clamp(32, 32700));
+                let a = next() % 16000;
+                let b = a + 1 + next() % 16000;
+                let range = inside((a, b));
+                assert_eq!(snapshot_parts(range, &pending, inside),
+                    snapshot_parts_pairwise(range, &pending, inside));
+            }
+        }
+        let identity = |r| r;
+        let mut pending: Vec<_> = (0..2800).map(|i| (i * 8 + 2, i * 8 + 4)).collect();
+        for range in [(0, 22400), (8, 16), (9, 9), (50000, 60000)] {
+            assert_eq!(snapshot_parts(range, &pending, identity),
+                snapshot_parts_pairwise(range, &pending, identity));
+        }
+        pending.push((5, 5));
+        assert_eq!(snapshot_parts((0, 22400), &pending, identity),
+            snapshot_parts_pairwise((0, 22400), &pending, identity));
+        pending.push((0, 22400));
+        assert!(snapshot_parts((0, 22400), &pending, identity).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -1261,7 +1485,7 @@ mod relay_tests {
 static POOL: Mutex<Vec<Snapshot>> = Mutex::new(Vec::new());
 
 /// A copy's snapshot: room for the whole copy reserved in the address
-/// space, and memory committed only in the 64 KiB granules of the ranges
+/// space, and memory committed only in the selected granules of the ranges
 /// shaders are declared to write ([`Snapshot::commit`]).
 ///
 /// It was a `Vec` with room for the whole copy: the system's commit was
@@ -1281,6 +1505,9 @@ pub(crate) struct Snapshot {
     /// A bit per granule.
     committed: Vec<u64>,
     committed_bytes: usize,
+    // For small, fully committed snapshots, the process heap owns the bytes.
+    // Large or sparse snapshots keep the original VirtualAlloc backing.
+    small: Option<Vec<u8>>,
 }
 
 // SAFETY: the memory is our own and is reached only under the copy's
@@ -1289,26 +1516,157 @@ unsafe impl Send for Snapshot {}
 // SAFETY: as above.
 unsafe impl Sync for Snapshot {}
 
-/// The unit snapshots are committed in.
+/// Reserve at the Windows allocation granularity, but optionally commit at
+/// the actual OS page size. Committed bits always describe exactly the
+/// granularity selected once for this process, not the reservation size.
 const GRANULE: usize = 64 << 10;
+
+pub(crate) fn snapshot_granule() -> usize {
+    static GRANULE_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GRANULE_BYTES.get_or_init(|| {
+        if !std::env::var_os("VICTORY_FINE_SNAPSHOT_COMMIT").is_some_and(|v| v == "1") {
+            return GRANULE;
+        }
+        use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+        // SAFETY: GetSystemInfo fills the caller's local structure.
+        let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+        unsafe { GetSystemInfo(&mut info) };
+        let page = info.dwPageSize as usize;
+        if page.is_power_of_two() && page <= GRANULE && GRANULE % page == 0 {
+            page
+        } else {
+            GRANULE
+        }
+    })
+}
+
+fn snapshot_fit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SNAPSHOT_FIT").is_some_and(|v| v == "1"))
+}
+
+/// Count the missing bits in the half-open interval, ignoring unused
+/// bitmap tail bits. One popcount per word, not per page.
+fn missing_bits(bits: &[u64], first: usize, last: usize) -> usize {
+    if first >= last { return 0; }
+    let (a, b) = (first / 64, (last - 1) / 64);
+    let mut present = 0usize;
+    for (i, &word) in bits[a..=b].iter().enumerate() {
+        let index = a + i;
+        let lo = if index == a { first % 64 } else { 0 };
+        let hi = if index == b { (last - 1) % 64 + 1 } else { 64 };
+        let lower = u64::MAX << lo;
+        let upper = u64::MAX >> (64 - hi);
+        present += (word & lower & upper).count_ones() as usize;
+    }
+    last - first - present
+}
+
+/// Keep a sorted subsequence that fits the byte budget. An oversized
+/// candidate must not cause every smaller, affordable candidate to go.
+fn compact_pool<T>(pool: &mut [T], limit: usize, budget: usize, mut bytes: impl FnMut(&T) -> usize) -> usize {
+    let (mut kept, mut remaining) = (0, budget);
+    for i in 0..pool.len() {
+        if kept == limit { break; }
+        let size = bytes(&pool[i]);
+        if size <= remaining {
+            remaining -= size;
+            pool.swap(kept, i);
+            kept += 1;
+        }
+    }
+    kept
+}
+
+#[cfg(test)]
+mod snapshot_v13_tests {
+    use super::{compact_pool, missing_bits};
+    #[test]
+    fn bitmap_fit_matches_individual_bits() {
+        let bits = [0x12345678abcdef01, 0, u64::MAX, 0x55aa55aa55aa55aa];
+        for a in 0..256 {
+            for b in a..=256 {
+                let expected = (a..b).filter(|&i| bits[i / 64] & (1 << (i % 64)) == 0).count();
+                assert_eq!(missing_bits(&bits, a, b), expected);
+            }
+        }
+    }
+    #[test]
+    fn oversized_snapshots_do_not_discard_small_ones() {
+        let mut pool = [100, 10, 9, 4, 2];
+        let kept = compact_pool(&mut pool, 3, 16, |n| *n);
+        assert_eq!(&pool[..kept], &[10, 4, 2]);
+        pool.sort_unstable();
+        assert_eq!(pool, [2, 4, 9, 10, 100]);
+    }
+}
 
 /// Since the start: snapshot granules committed and their bytes, commits
 /// refused, and snapshots that waited for memory.
 pub(crate) static SNAPSHOT_COMMITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+const SMALL_SNAPSHOT_MAX: usize = 64 << 10;
+const SMALL_SNAPSHOT_BUDGET: u64 = 64 << 20;
+static SMALL_SNAPSHOT_LIVE: AtomicU64 = AtomicU64::new(0);
+static SMALL_SNAPSHOT_CREATED: AtomicU64 = AtomicU64::new(0);
+static SMALL_SNAPSHOT_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+fn small_snapshot_heap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SMALL_SNAPSHOT_HEAP").is_some_and(|v| v == "1"))
+}
+
+fn small_snapshot_charge(live: u64, bytes: u64) -> Option<u64> {
+    live.checked_add(bytes).filter(|&next| next <= SMALL_SNAPSHOT_BUDGET)
+}
+
 impl Snapshot {
-    /// Room for `n` bytes, reserved, nothing committed. `None`: no address
-    /// space (not expected).
+    /// A bounded, fallible heap allocation for tiny snapshots. All its
+    /// granules are present, so commit() never calls VirtualAlloc for it.
+    /// No snapshot contents survive as valid when reused; writing() still
+    /// initializes the original declared ranges before any comparison.
+    fn reserve_small(n: usize) -> Option<Self> {
+        if n == 0 || n > SMALL_SNAPSHOT_MAX { return None; }
+        let granule = snapshot_granule();
+        let reserved = n.checked_next_multiple_of(granule)?;
+        let words = (reserved / granule).div_ceil(64);
+        let mut committed = Vec::new();
+        committed.try_reserve_exact(words).ok()?;
+        committed.resize(words, u64::MAX);
+        SMALL_SNAPSHOT_LIVE.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |live| small_snapshot_charge(live, reserved as u64)).ok()?;
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(reserved).is_err() {
+            SMALL_SNAPSHOT_LIVE.fetch_sub(reserved as u64, Ordering::AcqRel);
+            return None;
+        }
+        bytes.resize(reserved, 0);
+        let base = bytes.as_mut_ptr();
+        SMALL_SNAPSHOT_CREATED.fetch_add(1, Ordering::Relaxed);
+        Some(Self { base, reserved, committed, committed_bytes: reserved, small: Some(bytes) })
+    }
+
+    /// Room for `n` bytes: sparse VM backing, or fully backed small heap
+    /// storage when enabled. `None`: allocation failed.
     fn reserve(n: usize) -> Option<Snapshot> {
         use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
-        let reserved = n.max(1).next_multiple_of(GRANULE);
+        if small_snapshot_heap() && n != 0 && n <= SMALL_SNAPSHOT_MAX {
+            if let Some(snapshot) = Self::reserve_small(n) { return Some(snapshot); }
+            SMALL_SNAPSHOT_FALLBACK.fetch_add(1, Ordering::Relaxed);
+        }
+        let reserved = n.max(1).checked_next_multiple_of(GRANULE)?;
+        let words = (reserved / snapshot_granule()).div_ceil(64);
+        let mut committed = Vec::new();
+        committed.try_reserve_exact(words).ok()?;
+        committed.resize(words, 0);
         // SAFETY: a reservation of our own; nothing is read or written yet.
         let base = unsafe { VirtualAlloc(std::ptr::null(), reserved, MEM_RESERVE, PAGE_NOACCESS) }.cast::<u8>();
         let mut snapshot = (!base.is_null()).then(|| Snapshot {
             base,
             reserved,
-            committed: vec![0; (reserved / GRANULE).div_ceil(64)],
+            committed,
             committed_bytes: 0,
+            small: None,
         })?;
         // `VICTORY_SNAPSHOT_COMMIT_ALL=1`: the whole room committed at once,
         // as the `Vec` it was (for an A/B of commit and time).
@@ -1347,7 +1705,9 @@ impl Snapshot {
         if from >= to {
             return true;
         }
-        let (first, last) = (from / GRANULE, to.div_ceil(GRANULE));
+        if self.small.is_some() { return true; }
+        let granule = snapshot_granule();
+        let (first, last) = (from / granule, to.div_ceil(granule));
         let mut g = first;
         while g < last {
             if self.committed[g / 64] & (1 << (g % 64)) != 0 {
@@ -1359,9 +1719,9 @@ impl Snapshot {
             while end < last && self.committed[end / 64] & (1 << (end % 64)) == 0 {
                 end += 1;
             }
-            let bytes = (end - g) * GRANULE;
+            let bytes = (end - g) * granule;
             // SAFETY: inside our own reservation.
-            let at = unsafe { VirtualAlloc(self.base.add(g * GRANULE).cast(), bytes, MEM_COMMIT, PAGE_READWRITE) };
+            let at = unsafe { VirtualAlloc(self.base.add(g * granule).cast(), bytes, MEM_COMMIT, PAGE_READWRITE) };
             if at.is_null() {
                 SNAPSHOT_COMMITS[2].fetch_add(1, Ordering::Relaxed);
                 return false;
@@ -1380,6 +1740,11 @@ impl Snapshot {
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
+        if let Some(bytes) = self.small.take() {
+            drop(bytes);
+            SMALL_SNAPSHOT_LIVE.fetch_sub(self.reserved as u64, Ordering::AcqRel);
+            return;
+        }
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
         // SAFETY: our own reservation, which nothing reads any more.
         unsafe { VirtualFree(self.base.cast(), 0, MEM_RELEASE) };
@@ -1390,12 +1755,24 @@ impl Drop for Snapshot {
 /// that size (its committed granules come with it): a small copy's snapshot
 /// took the 174 MB buffer kept for the big heap's, which then got another,
 /// until eight of them were reserved (1.4 GB in run 24).
-fn pooled(n: usize) -> Option<Snapshot> {
+fn pooled(n: usize, from: usize, to: usize) -> Option<Snapshot> {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let most = n.saturating_mul(4).max(1 << 20);
     let fit = if ordered_snapshots() {
         let at = pool.partition_point(|v| v.capacity() >= n);
-        at.checked_sub(1).filter(|&i| pool[i].capacity() <= most)
+        let nearest = at.checked_sub(1).filter(|&i| pool[i].capacity() <= most);
+        if snapshot_fit() && from < to && to <= n {
+            let granule = snapshot_granule();
+            let first = from / granule;
+            let last = to.div_ceil(granule);
+            // Look at a bounded number of best-sized idle reservations.
+            // A warm bitmap matching the next range avoids recommit faults.
+            (0..at).rev().take(16).take_while(|&i| pool[i].capacity() <= most)
+                .min_by_key(|&i| (missing_bits(&pool[i].committed, first, last), pool[i].capacity()))
+                .or(nearest)
+        } else {
+            nearest
+        }
     } else {
         pool.iter()
             .enumerate()
@@ -1534,18 +1911,180 @@ fn give_back(v: Snapshot) {
         pool.push(v);
         pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     }
-    let (mut kept_n, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.committed());
-        if (adaptive || kept_n > 0) && total > budget {
-            break;
-        }
-        kept_n += 1;
-    }
+    let kept_n = if adaptive && snapshot_fit() {
+        compact_pool(&mut pool, snapshots_kept(), budget, Snapshot::committed)
+    } else {
+        retained_snapshot_count(pool.iter().map(Snapshot::committed), snapshots_kept(), budget, adaptive)
+    };
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept_n);
     drop(pool);
     drop(gone);
+}
+
+/// Opt-in relay retirement: detach completed snapshots under their local
+/// locks, then return them to the global pool in bounded batches.
+pub(crate) fn batch_snapshot_retire() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BATCH_SNAPSHOT_RETIRE").is_some_and(|v| v == "1"))
+}
+
+/// Pick the same largest-first prefix as give_back, without touching memory.
+fn retained_snapshot_count(
+    bytes: impl Iterator<Item = usize>, most: usize, budget: usize, adaptive: bool,
+) -> usize {
+    let (mut kept, mut total) = (0, 0usize);
+    for bytes in bytes.take(most) {
+        total = total.saturating_add(bytes);
+        if (adaptive || kept > 0) && total > budget {
+            break;
+        }
+        kept += 1;
+    }
+    kept
+}
+
+#[cfg(test)]
+#[test]
+fn batch_snapshot_retention_limits() {
+    assert_eq!(retained_snapshot_count([8, 4, 2].into_iter(), 3, 12, true), 2);
+    assert_eq!(retained_snapshot_count([8, 4, 2].into_iter(), 3, 7, true), 0);
+    assert_eq!(retained_snapshot_count([8, 4, 2].into_iter(), 3, 7, false), 1);
+    assert_eq!(retained_snapshot_count([8, 4, 2].into_iter(), 1, 99, true), 1);
+    assert_eq!(retained_snapshot_count([0, 0].into_iter(), 0, 99, true), 0);
+}
+
+/// One policy evaluation, pool lock, sort and trim per batch. The input
+/// vector is reused as scratch space for evicted snapshots. No background
+/// reclaim queue: on pressure all detached memory is released synchronously.
+fn give_back_batch(returned: &mut Vec<Snapshot>) {
+    if returned.is_empty() {
+        return;
+    }
+    let adaptive = adaptive_snapshots();
+    if adaptive && crate::residency::commit_short() {
+        trim_idle_snapshots();
+        returned.clear();
+        return;
+    }
+    let share = crate::residency::ram_share(64, 64 << 20, 512 << 20) as usize;
+    let bytes = returned.iter().map(Snapshot::committed).fold(0usize, usize::saturating_add);
+    let recent = recent_snapshots(bytes);
+    let most = crate::residency::ram_share(16, 128 << 20, 1 << 30) as usize;
+    let floor = recent.min(most);
+    let budget = if adaptive && crate::residency::pressured() { share.min(128 << 20) } else { share }.max(floor);
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.try_reserve(returned.len()).is_err() {
+        drop(pool);
+        returned.clear();
+        return;
+    }
+    pool.append(returned);
+    // Largest first, as required by the ordered lookup in pooled().
+    // Unstable sort avoids a temporary allocation under memory pressure.
+    pool.sort_unstable_by_key(|v| std::cmp::Reverse(v.capacity()));
+    let kept = if adaptive && snapshot_fit() {
+        compact_pool(&mut pool, snapshots_kept(), budget, Snapshot::committed)
+    } else {
+        retained_snapshot_count(pool.iter().map(Snapshot::committed), snapshots_kept(), budget, adaptive)
+    };
+    if returned.try_reserve(pool.len() - kept).is_err() {
+        // Even scratch storage could not be allocated: release the entire
+        // idle pool rather than abort or leave the budget exceeded.
+        let gone = std::mem::take(&mut *pool);
+        drop(pool);
+        drop(gone);
+        return;
+    }
+    returned.extend(pool.drain(kept..));
+    drop(pool);
+    returned.clear();
+}
+
+/// Bounded, relay-local ownership of snapshots no flight needs any more.
+/// Nothing in this collection is visible to active shadow readers.
+/// The limit bounds extra idle memory while a batch is being collected;
+/// a single large snapshot is flushed immediately.
+pub(crate) struct SnapshotReturns {
+    items: Vec<Snapshot>,
+    bytes: usize,
+    count: u64,
+    total_bytes: u64,
+    batches: u64,
+    pool_us: u64,
+    started: std::time::Instant,
+}
+
+impl SnapshotReturns {
+    const MAX_BYTES: usize = 32 << 20;
+    const MAX_ITEMS: usize = 64;
+
+    pub(crate) fn new() -> Self {
+        Self { items: Vec::new(), bytes: 0, count: 0, total_bytes: 0, batches: 0,
+            pool_us: 0, started: std::time::Instant::now() }
+    }
+
+    fn push(&mut self, snapshot: Snapshot) {
+        let bytes = snapshot.committed();
+        self.count += 1;
+        self.total_bytes = self.total_bytes.saturating_add(bytes as u64);
+        if self.items.len() >= Self::MAX_ITEMS || self.bytes.saturating_add(bytes) > Self::MAX_BYTES {
+            self.flush();
+        }
+        if self.items.try_reserve(1).is_err() {
+            let started = std::time::Instant::now();
+            drop(snapshot);
+            self.pool_us += started.elapsed().as_micros() as u64;
+            return;
+        }
+        self.bytes += bytes;
+        self.items.push(snapshot);
+        if self.bytes >= Self::MAX_BYTES || self.items.len() >= Self::MAX_ITEMS {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        give_back_batch(&mut self.items);
+        self.bytes = 0;
+        self.batches += 1;
+        self.pool_us += started.elapsed().as_micros() as u64;
+    }
+
+    pub(crate) fn finish(mut self) {
+        self.flush();
+        // Separate pool work (including VirtualFree) from range bookkeeping
+        // and lock waits. Totals since start, logged at most every 5 seconds.
+        #[cfg(feature = "diagnostics")]
+        {
+            static TOTALS: Mutex<[u64; 5]> = Mutex::new([0; 5]);
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            let total_us = self.started.elapsed().as_micros() as u64;
+            let values = [self.count, self.total_bytes, self.batches,
+                total_us.saturating_sub(self.pool_us), self.pool_us];
+            let mut totals = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+            for (total, value) in totals.iter_mut().zip(values) {
+                *total = total.saturating_add(value);
+            }
+            let values = *totals;
+            drop(totals);
+            let now = crate::host::coarse_ms();
+            let last = LAST.load(Ordering::Relaxed);
+            if now.saturating_sub(last) >= 5000 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                tracing::info!(snapshots = values[0], committed_mib = values[1] >> 20,
+                    batches = values[2], range_bookkeeping_ms = values[3] / 1000,
+                    pool_work_ms = values[4] / 1000,
+                    small_heap_created = SMALL_SNAPSHOT_CREATED.load(Ordering::Relaxed),
+                    small_heap_fallback = SMALL_SNAPSHOT_FALLBACK.load(Ordering::Relaxed),
+                    small_heap_live_bytes = SMALL_SNAPSHOT_LIVE.load(Ordering::Relaxed),
+                    "snapshot retirement batches, cumulative (VICTORY_BATCH_SNAPSHOT_RETIRE)");
+            }
+        }
+    }
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -1851,7 +2390,37 @@ pub(crate) fn take_snapshots() {
     if snaps.is_empty() {
         return;
     }
-    wide(copy_jobs(snaps));
+    if snapshot_fit() {
+        // One compact plan and a fixed number of workers, instead of one
+        // heap-allocated closure + completion lock per 1 MiB of copying.
+        let mut pieces = Vec::new();
+        let mut ends = Vec::new();
+        let mut bytes = 0;
+        for (src, dst, len) in snaps {
+            let mut at = 0;
+            while at < len {
+                let n = (WIDE_JOB - bytes).min(len - at);
+                pieces.push((src + at, dst + at, n));
+                at += n;
+                bytes += n;
+                if bytes == WIDE_JOB {
+                    ends.push(pieces.len());
+                    bytes = 0;
+                }
+            }
+        }
+        if bytes != 0 { ends.push(pieces.len()); }
+        wide_each(ends.len(), move |i| {
+            let start = if i == 0 { 0 } else { ends[i - 1] };
+            for &(src, dst, len) in &pieces[start..ends[i]] {
+                // SAFETY: identical disjoint snapshot ranges to copy_jobs;
+                // all workers finish before take_snapshots returns.
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+            }
+        });
+    } else {
+        wide(copy_jobs(snaps));
+    }
 }
 
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
@@ -1921,43 +2490,38 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
     // A job's part of a scan: the scan, then which and place.
     type Part = (usize, usize, usize, usize, usize, usize, usize);
-    let found: Arc<Mutex<Found>> = Arc::default();
-    let mut jobs: Vec<Job> = Vec::new();
+    let mut groups: Vec<Vec<Part>> = Vec::new();
     let mut group: Vec<Part> = Vec::new();
     let mut bytes = 0;
-    let flush = |group: &mut Vec<Part>, jobs: &mut Vec<Job>| {
-        let group = std::mem::take(group);
-        if group.is_empty() {
-            return;
-        }
-        let found = found.clone();
-        jobs.push(Box::new(move || {
-            let mut mine: Found = Vec::with_capacity(group.len());
-            for (data, before, start, from, to, which, place) in group {
-                let mut pieces = Vec::new();
-                let mut at = from;
-                while at < to {
-                    let n = (PIECE - (start + at) % PIECE).min(to - at);
-                    // SAFETY: inside the copy's mapping and its snapshot
-                    // (which holds the copy's bytes at the copy's offsets);
-                    // nothing writes either while a submission's results
-                    // are compared.
-                    let (now, old) = unsafe {
-                        (
-                            std::slice::from_raw_parts((data + at) as *const u8, n),
-                            std::slice::from_raw_parts((before + at) as *const u8, n),
-                        )
-                    };
-                    if now != old {
-                        pieces.push((at, n));
-                    }
-                    at += n;
-                }
-                mine.push((which, place, pieces));
-            }
-            found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
-        }));
+    let flush = |group: &mut Vec<Part>, groups: &mut Vec<Vec<Part>>| {
+        if !group.is_empty() { groups.push(std::mem::take(group)); }
     };
+    fn compare(group: &[Part]) -> Found {
+        let mut mine: Found = Vec::with_capacity(group.len());
+        for (data, before, start, from, to, which, place) in group.iter().copied() {
+            let mut pieces = Vec::new();
+            let mut at = from;
+            while at < to {
+                let n = (PIECE - (start + at) % PIECE).min(to - at);
+                // SAFETY: inside the copy's mapping and its snapshot
+                // (which holds the copy's bytes at the copy's offsets);
+                // nothing writes either while a submission's results
+                // are compared.
+                let (now, old) = unsafe {
+                    (
+                        std::slice::from_raw_parts((data + at) as *const u8, n),
+                        std::slice::from_raw_parts((before + at) as *const u8, n),
+                    )
+                };
+                if now != old {
+                    pieces.push((at, n));
+                }
+                at += n;
+            }
+            mine.push((which, place, pieces));
+        }
+        mine
+    }
     let count = scans.len();
     for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
         let (mut at, mut place) = (from, 0);
@@ -1976,18 +2540,40 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
             place += 1;
             at = next;
             if bytes >= WIDE_JOB {
-                flush(&mut group, &mut jobs);
+                flush(&mut group, &mut groups);
                 bytes = 0;
             }
         }
     }
-    flush(&mut group, &mut jobs);
-    wide(jobs);
-    let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
-    found.sort_unstable_by_key(|f| (f.0, f.1));
+    flush(&mut group, &mut groups);
     let mut out = vec![Vec::new(); count];
-    for (which, _, pieces) in found {
-        out[which].extend(pieces);
+    if snapshot_fit() {
+        // Jobs have fixed sequence numbers. Publish independently and
+        // consume in the original scan order, no global result lock/sort.
+        let slots: Arc<Vec<std::sync::OnceLock<Found>>> = Arc::new(
+            (0..groups.len()).map(|_| std::sync::OnceLock::new()).collect());
+        let worker_slots = slots.clone();
+        wide_each(groups.len(), move |i| {
+            let _ = worker_slots[i].set(compare(&groups[i]));
+        });
+        for slot in slots.iter() {
+            for (which, _, pieces) in slot.get().expect("comparison job completed") {
+                out[*which].extend_from_slice(pieces);
+            }
+        }
+    } else {
+        let found: Arc<Mutex<Found>> = Arc::default();
+        let jobs: Vec<Job> = groups.into_iter().map(|group| {
+            let found = found.clone();
+            Box::new(move || {
+                let mine = compare(&group);
+                found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
+            }) as Job
+        }).collect();
+        wide(jobs);
+        let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
+        found.sort_unstable_by_key(|f| (f.0, f.1));
+        for (which, _, pieces) in found { out[which].extend(pieces); }
     }
     out
 }
@@ -2004,6 +2590,12 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// where the card does the search (`VICTORY_CARD_BUFFERS_MIN_MB`); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
+    coverage::line();
+    if card_small_quota() != 0 {
+        tracing::info!(small_card_mb = CARD_SMALL_BYTES.load(Ordering::Relaxed) >> 20,
+            small_refused_mb = CARD_SMALL_REFUSED.load(Ordering::Relaxed) >> 20,
+            "small GPU mirror quota");
+    }
     let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if c.iter().all(|&v| v == 0.0) {
         return;
@@ -2732,6 +3324,9 @@ impl Drop for Shadow {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                if card_small_quota() != 0 && card.size < CARD_SMALL_LIMIT {
+                    CARD_SMALL_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
@@ -3054,15 +3649,51 @@ pub(crate) fn let_go_idle() {
         if ordered_snapshots() && crate::residency::critical_commit() {
             idle_ms = idle_ms.min(250);
         }
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
+        static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let budget = *BUDGET.get_or_init(|| std::env::var("VICTORY_AMD_WINDOW_BUDGET_MB")
+            .ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1 << 20));
+        let pressure = crate::residency::pressured() || crate::residency::critical_commit();
+        let critical = crate::residency::critical_commit();
+        let mut seen = std::collections::HashSet::new();
+        let mut bytes = 0u64;
+        let mut idle = Vec::new();
+        let mut extra = Vec::new();
+        for (&key, s) in map.iter() {
+            let shared = s.place.is_none() && !s.mapped;
+            if budget != 0 && pressure && shared && seen.insert(Arc::as_ptr(s) as usize) {
+                bytes = bytes.saturating_add(s.len);
+            }
+            let used = s.used.load(Ordering::Relaxed);
+            let normal = crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
+            let early = budget != 0 && pressure && shared
+                && crate::host::long_ago(used, if critical { 250 } else { 1000 }, IDLE_FRAMES);
+            if !(normal || early) || Arc::strong_count(s) != 1
+                || crate::host::references(&s.buffer) != (if s.section_backed { 2 } else { 1 })
+            { continue; }
+            if normal {
+                idle.push(key);
+                if shared { bytes = bytes.saturating_sub(s.len); }
+            } else if early {
+                extra.push((used, key, s.len));
+            }
+        }
+        if budget != 0 && pressure {
+            let limit = if critical { budget / 2 } else { budget };
+            extra.sort_unstable_by_key(|&(used, _, _)| used);
+            let mut selected = 0u64;
+            for (_, key, len) in extra {
+                if bytes <= limit { break; }
+                idle.push(key);
+                bytes = bytes.saturating_sub(len);
+                selected += len;
+            }
+            #[cfg(feature = "diagnostics")]
+            if selected != 0 {
+                tracing::info!(selected_mib = selected >> 20, remaining_mib = bytes >> 20,
+                    target_mib = limit >> 20, "AMD port: idle shared windows selected for fence retirement");
+            }
+            let _ = selected;
+        }
         let gone: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
         // Still under LOOSE's write lock: no ask is answered in between.
         if sticky_windows() && !gone.is_empty() {
@@ -3184,6 +3815,7 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
+        shadow.section_backed = placed.section_backed;
         shadow.place = Some((placed.heap, placed.bias));
         shadow
     }
@@ -3235,6 +3867,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            section_backed: false,
         }
     }
 
@@ -3321,7 +3954,7 @@ impl Shadow {
             let ready = {
                 let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
                 if before.is_none() {
-                    *before = pooled(self.len as usize);
+                    *before = pooled(self.len as usize, from, to);
                 }
                 before.as_mut().is_some_and(|snapshot| snapshot.commit(from, to))
             };
@@ -3350,24 +3983,11 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
-                }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
-            }
-            parts = rest;
-        }
+        let (from, to) = self.inside(address, len);
+        let start = self.start as usize;
+        let parts = pending.gaps(start + from, start + to)
+            .map(|gaps| gaps.into_iter().map(|(a,b)| (a - start, b - start)).collect())
+            .unwrap_or_else(|| snapshot_parts((from, to), pending.exact(), |(a, e)| self.inside(a, e - a)));
         pending.push(range);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
@@ -3652,6 +4272,14 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
+        self.finish_ranges(ranges, None);
+    }
+
+    pub(crate) fn copy_back_done_batched(&self, ranges: &[(usize, usize)], returned: &mut SnapshotReturns) {
+        self.finish_ranges(ranges, Some(returned));
+    }
+
+    fn finish_ranges(&self, ranges: &[(usize, usize)], returned: Option<&mut SnapshotReturns>) {
         if self.place.is_some() {
             return;
         }
@@ -3669,7 +4297,15 @@ impl Shadow {
             // Kept for the next submission, if it is worth it (a megabyte
             // or more) and there is room.
             let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-            if !kept.1 && self.len >= 1 << 20 {
+            // A retained baseline is optional after its final declaration
+            // retires. Under commit pressure discard it instead of keeping
+            // its pages resident for the next use. Never change live ranges.
+            let short = coverage::enabled() && crate::residency::commit_short();
+            if short && kept.1 {
+                KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+                kept.1 = false;
+            }
+            if !short && !kept.1 && self.len >= 1 << 20 {
                 if KEPT_BYTES.fetch_add(self.len, Ordering::Relaxed) + self.len <= kept_most() {
                     kept.1 = true;
                 } else {
@@ -3684,7 +4320,28 @@ impl Shadow {
             // the snapshot's.)
             kept.0.clear();
         }
-        if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if coverage::enabled() && crate::residency::commit_short() {
+            // No pending declarations remain. Take the entire reservation
+            // out of the shadow and release outside the locks, bypassing
+            // the adaptive warm pool while commit is scarce.
+            let bytes = self.before.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(pending);
+            if let Some(bytes) = bytes {
+                let committed = bytes.committed();
+                drop(bytes);
+                coverage::RELEASED.fetch_add(committed as u64, Ordering::Relaxed);
+            }
+            return;
+        }
+        if let Some(returned) = returned {
+            // Detach atomically with pending, but never run the global pool
+            // or VirtualFree while holding the copy's pending/before locks.
+            let bytes = self.before.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(pending);
+            if let Some(bytes) = bytes {
+                returned.push(bytes);
+            }
+        } else if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
             give_back(bytes);
         }
     }
@@ -3725,7 +4382,7 @@ impl Shadow {
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).overlaps(from, to)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -3982,14 +4639,17 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
+        // Take the plan under the existing pending lock, then release it
+        // before doing any refresh (as in the legacy path).
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(gaps) = pending.gaps(from, to) {
+            drop(pending);
+            return gaps.into_iter().map(|(a, b)| self.update_free(a, b)).sum();
+        }
+        let mut busy: Vec<(usize, usize)> = pending.iter().copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
+        drop(pending);
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -4026,7 +4686,7 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).overlaps(from, to) {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -5156,40 +5816,73 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 /// goes when no list and no slot holds it any more. Returns how many.
 pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
+    let sections = crate::inplace::section_touches(at, len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    let touches = |s: &Shadow| {
+        let (lo, hi) = if s.section_backed {
+            (s.start & !((64 << 10) - 1), (s.start + s.len).next_multiple_of(64 << 10))
+        } else { (s.start, s.start + s.len) };
+        s.place.is_some() && lo < end && at < hi
+    };
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
-            .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
-            .map(|(key, _)| *key)
-            .collect();
+        let low = if sections { 0 } else { at.saturating_sub(WINDOW) };
+        let upper = if sections { end.saturating_add((64 << 10) - 1) } else { end };
+        let keys: Vec<(u64, u64)> = map.range((low, 0)..(upper, 0))
+            .filter(|(_, shadow)| touches(shadow))
+            .map(|(key, _)| *key).collect();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        if !gone.is_empty() && sticky_windows() {
+            STICKY.write().unwrap_or_else(|e| e.into_inner()).retain(|_, key| map.contains_key(key));
+        }
     }
     {
-        // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
-            if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+        // A section port can cover more than 4 MiB and can start before the
+        // 256 most recent entries. Scan all preceding entries only then.
+        let upper = if sections { end.saturating_add((64 << 10) - 1) } else { end };
+        let most = if sections { usize::MAX } else { 256 };
+        for (_, entry) in map.range_mut(..(upper, 0)).rev().take(most) {
+            if entry.shadow.as_ref().is_some_and(|s| touches(s)) {
                 gone.extend(entry.shadow.take());
             }
         }
     }
-    let n = gone.len() as u64;
-    for shadow in gone {
-        crate::host::retire(shadow);
+    // Keep the old COM identity live until descriptor sync replaces slots
+    // still pointing at that mapping. No dynamic slot is reclaimed early.
+    if sections {
+        REMAPPED_SECTION_WINDOWS.lock().unwrap_or_else(|e| e.into_inner())
+            .extend(gone.iter().filter(|s| s.section_backed).map(|s| s.buffer.clone()));
     }
+    let n = gone.len() as u64;
+    for shadow in gone { crate::host::retire(shadow); }
     n
+}
+
+static REMAPPED_SECTION_WINDOWS: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
+pub(crate) fn take_remapped_section_windows() -> Vec<ID3D12Resource> {
+    std::mem::take(&mut *REMAPPED_SECTION_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// For the in-place census (`crate::inplace`): the title buffers (start,
 /// bytes, false) and the windows outside buffers that have a copy (start,
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
-    let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
+    // Count only buffers with actual host backing, not every registered buffer.
+    let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter()
+        .filter(|(_, entry)| entry.shadow.is_some())
+        .map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
+}
+
+/// Bytes of live window entries, for opt-in census triggers (not a budget).
+/// May overcount aliases; no allocation and no inspection of the OS here.
+pub(crate) fn window_backing_bytes() -> u64 {
+    LOOSE.read().unwrap_or_else(|e| e.into_inner()).keys()
+        .map(|&(_, len)| len).fold(0, u64::saturating_add)
 }
 
 /// The copy of the innermost title buffer holding `[address, address +
@@ -5446,6 +6139,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
+        if let Some(placed) = crate::inplace::place_section_for(key.0, len, false) {
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            return entry.shadow.clone();
+        }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -5543,6 +6240,63 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
     let start = address & !(grid - 1);
     (start, end.next_multiple_of(grid) - start)
 }
+
+/// A sized ask can use the smallest power-of-two cell which contains it,
+/// up to the traditional 4 MiB cell. Two such cells are either disjoint or
+/// nested; arbitrary multi-cell windows on a fine grid can overlap without
+/// one containing the other. Keep root views (no size) unchanged and keep
+/// the old grid for cross-4-MiB asks. This does not change view lengths.
+fn canonical_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CANONICAL_WINDOWS").is_some_and(|v| v == "1"))
+}
+
+fn canonical_window(address: u64, end: u64, grid: u64) -> (u64, u64) {
+    if end <= address || grid >= WINDOW || (address & !(WINDOW - 1)) != ((end - 1) & !(WINDOW - 1)) {
+        return window_of(address, end, grid);
+    }
+    let mut size = grid;
+    while size < WINDOW && (address & !(size - 1)) != ((end - 1) & !(size - 1)) {
+        size *= 2;
+    }
+    window_of(address, end, size)
+}
+
+#[cfg(test)]
+mod canonical_window_tests {
+    use super::*;
+    #[test]
+    fn sized_windows_cover_the_ask_without_changing_cross_cell_ranges() {
+        let grid = 512 << 10;
+        assert_eq!(canonical_window(0x410000, 0x420000, grid), (0x400000, grid));
+        assert_eq!(canonical_window(0x47f000, 0x481000, grid), (0x400000, 2 * grid));
+        assert_eq!(canonical_window(0x3ff000, 0x401000, grid), window_of(0x3ff000, 0x401000, grid));
+        for a in (0..WINDOW).step_by(65536) {
+            for n in [1, grid, grid + 1, 2 * grid + 1] {
+                let b = (a + n).min(WINDOW);
+                let (lo, len) = canonical_window(a, b, grid);
+                assert!(lo <= a && lo + len >= b && len.is_power_of_two());
+                assert_eq!(lo % len, 0);
+            }
+        }
+    }
+    #[test]
+    fn same_cell_windows_are_disjoint_or_nested() {
+        let grid = 512 << 10;
+        let mut spans = Vec::new();
+        for a in (0..WINDOW).step_by(65536) {
+            for n in [1, grid, 3 * grid / 2, 2 * grid + 1] {
+                spans.push(canonical_window(a, (a + n).min(WINDOW), grid));
+            }
+        }
+        for &(a, n) in &spans {
+            for &(b, m) in &spans {
+                assert!(a + n <= b || b + m <= a || (a <= b && b + m <= a + n) || (b <= a && a + n <= b + m));
+            }
+        }
+    }
+}
+
 
 /// Whether the window of an ask without a length begins at the ask instead
 /// of at the 4 MiB line below it. Such an ask (a root view) reads from its
@@ -5727,7 +6481,7 @@ static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::
 /// same bytes are made.
 fn sticky_windows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STICKY_WINDOWS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| canonical_windows() || std::env::var_os("VICTORY_STICKY_WINDOWS").is_some_and(|v| v == "1"))
 }
 
 /// Sized ask `(address, end)` -> the window key that answered it. Every
@@ -5745,7 +6499,9 @@ fn shared_window_lookup() -> bool {
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let canonical = canonical_windows() && !unsized_ask;
+    let named = if canonical { canonical_window(address, end, window()) }
+        else { window_of(address, end, if unsized_ask { WINDOW } else { window() }) };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
@@ -5767,7 +6523,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let sticky = sticky_windows() && fine() && !unsized_ask && !any;
     let select = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
         if sticky {
-            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            static CONTAINING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let containing = *CONTAINING.get_or_init(|| std::env::var_os("VICTORY_CONTAINING_WINDOWS").is_some_and(|v| v == "1"));
+            let low = if canonical || containing { cell.saturating_sub(WINDOW) } else { cell };
+            let there = map.range((low, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
             holder(there, address, end).unwrap_or(named)
         } else if unsized_ask && tails() {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
@@ -5789,6 +6548,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             note(shadow);
             return Some(shadow.clone());
         }
+        // A new sized ask can often reuse an existing window. With LOOSE
+        // held for reading, selection cannot race window insertion/removal.
+        // Remember under the same lock order as the exclusive path.
+        if snapshot_fit() && shared_window_lookup() {
+            let key = select(&map);
+            if let Some(shadow) = map.get(&key) {
+                STICKY.write().unwrap_or_else(|e| e.into_inner()).insert((address, end), key);
+                note(shadow);
+                return Some(shadow.clone());
+            }
+        }
     } else if simple || shared_window_lookup() {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         let key = if simple { named } else { select(&map) };
@@ -5805,20 +6575,24 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         None
     };
     let (start, len) = chosen.unwrap_or_else(|| select(&map));
-    if sticky {
-        // Every window inserted below has this key too.
-        STICKY.write().unwrap_or_else(|e| e.into_inner()).insert((address, end), (start, len));
-    }
+    let remember = || {
+        if sticky {
+            STICKY.write().unwrap_or_else(|e| e.into_inner()).insert((address, end), (start, len));
+        }
+    };
     if let Some(shadow) = map.get(&(start, len)) {
+        remember();
         note(shadow);
         return Some(shadow.clone());
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::inplace::place_for(start, len, true) {
+    if let Some(placed) = crate::inplace::place_section_for(start, len, true)
+        .or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        remember();
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
@@ -5832,6 +6606,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        remember();
         return Some(shadow);
     }
     let (buffer, data) = crate::heap_accounting::shadow_window(|| host()?.shared_buffer(len))?;
@@ -5869,6 +6644,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    remember();
     Some(shadow)
 }
 
@@ -5903,7 +6679,12 @@ pub(crate) fn shown_by(raw: *mut std::ffi::c_void, address: u64, end: u64) -> Op
     // asks with one start in their own cell or a window that holds them.
     let low = (address & !(WINDOW - 1)).saturating_sub(WINDOW);
     let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-    loose.range((low, 0)..=(address, u64::MAX)).map(|(_, s)| s).find(|s| holds(s)).cloned()
+    loose.range((low, 0)..=(address, u64::MAX)).map(|(_, s)| s).find(|s| holds(s))
+        .or_else(|| {
+            if canonical_windows() {
+                loose.range(..(low, 0)).map(|(_, s)| s).find(|s| holds(s))
+            } else { None }
+        }).cloned()
 }
 
 /// Since the last frame line: askings for such copies, and copies made.
@@ -6155,4 +6936,34 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod snapshot_v19_tests {
+    use super::*;
+
+    #[test]
+    fn small_snapshot_budget_is_bounded() {
+        assert_eq!(small_snapshot_charge(0, 4096), Some(4096));
+        assert_eq!(small_snapshot_charge(SMALL_SNAPSHOT_BUDGET - 4096, 4096), Some(SMALL_SNAPSHOT_BUDGET));
+        assert_eq!(small_snapshot_charge(SMALL_SNAPSHOT_BUDGET, 1), None);
+        assert_eq!(small_snapshot_charge(u64::MAX, 1), None);
+    }
+
+    #[test]
+    fn small_snapshot_backing_is_owned_and_fully_committed() {
+        let mut a = Snapshot::reserve_small(4097).expect("small allocation");
+        let mut b = Snapshot::reserve_small(4097).expect("small allocation");
+        assert!(a.capacity() >= 4097);
+        assert_eq!(a.committed(), a.capacity());
+        assert_ne!(a.as_ptr(), b.as_ptr());
+        assert!(a.commit(1, 4097));
+        assert!(b.commit(0, 4097));
+        unsafe {
+            a.as_mut_ptr().add(4096).write(23);
+            assert_eq!(b.as_ptr().add(4096).read(), 0);
+            assert_eq!(a.as_ptr().add(4096).read(), 23);
+        }
+        assert!(Snapshot::reserve_small(SMALL_SNAPSHOT_MAX + 1).is_none());
+    }
 }
